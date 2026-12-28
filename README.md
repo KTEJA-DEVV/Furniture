@@ -46,16 +46,42 @@ Staff can record stock in/out and request transfers; managers can also adjust st
 | `BUSINESS_TZ` | system zone | Defines the "business day" used by reports |
 | `REPORT_TIME` | 21:00 | Local time after which the daily report and backup are generated |
 | `COOKIE_SECURE` | false | Set `true` behind HTTPS |
+| `TRUST_PROXY` | false | Set `true` behind a reverse proxy so login throttling uses the real client IP |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | unset | First start on an empty database: creates the 5 units and this admin |
 | `SESSION_HOURS` | 12 | Session lifetime |
 
-## Production setup
+## Production deployment
 
+**This app cannot run on Vercel or any static/serverless host.** It is a long-running Node server with a SQLite database file and a nightly scheduler, so it needs a host that runs a persistent process with a **persistent disk**. On Vercel you will only see the "Cannot reach the server" page, because the Node server never starts and the disk is wiped between requests.
+
+### Option A: Render (included blueprint)
+1. Push this repo to GitHub (done) and in Render choose **New → Blueprint**, selecting the repo. It reads `render.yaml` and builds the `Dockerfile`.
+2. When prompted, set `ADMIN_EMAIL` and `ADMIN_PASSWORD` (8+ characters, letters and numbers). On first start the app creates **Unit 1 to Unit 5** and that one admin. After that you can delete `ADMIN_PASSWORD` from the environment.
+3. The blueprint attaches a 1 GB disk at `/data` (database, daily backups, uploaded images). Persistent disks need a paid instance type.
+4. Open `https://<your-service>.onrender.com/admin`, sign in, then create each unit's login in **User Management** (Unit 1 manager and so on). Units sign in at `/unit/1` … `/unit/5`.
+
+### Option B: any Docker host (Fly.io, Railway, a VPS)
 ```bash
-node server/seed.js --bootstrap you@company.com 'StrongPass123'   # 5 branches + one admin, no demo data
-NODE_ENV=production COOKIE_SECURE=true PORT=3000 npm start
+docker build -t luxehome .
+docker run -d -p 3000:3000 -v luxehome-data:/data \
+  -e ADMIN_EMAIL=you@company.com -e ADMIN_PASSWORD='StrongPass123' \
+  -e BUSINESS_TZ=Asia/Kolkata luxehome
 ```
-Run behind a TLS-terminating reverse proxy (nginx, Caddy) and keep it alive with systemd or a container. Back up `data/` (the app also writes a consistent snapshot daily to `BACKUP_DIR`). Run a single app instance: the scheduler and SQLite write lock assume one process.
-Create branch users in **User Management**.
+Put it behind HTTPS (the platform's TLS, Caddy or nginx). The image defaults to `COOKIE_SECURE=true` and `TRUST_PROXY=true`, which is right behind a TLS proxy. If you expose the container directly on plain HTTP, set both to `false`. Health check: `GET /healthz`.
+
+### Option C: plain Node on a server
+```bash
+node server/seed.js --bootstrap you@company.com 'StrongPass123'   # 5 units + one admin, no demo data
+NODE_ENV=production COOKIE_SECURE=true TRUST_PROXY=true PORT=3000 npm start
+```
+Keep it alive with systemd or pm2.
+
+### Production checklist
+- Run exactly **one** instance (the scheduler and SQLite write lock assume a single process). Do not enable autoscaling.
+- Back up the `/data` volume. The app also writes a database snapshot to `BACKUP_DIR` after `REPORT_TIME` every day and keeps the last `BACKUP_KEEP`.
+- Do **not** run `npm run seed` in production: it wipes the database and loads demo accounts with known passwords.
+- Set `BUSINESS_TZ` so each business day, and the end-of-day report, follow your local time.
+- Scaling beyond one server or needing Vercel-style hosting means moving from SQLite to PostgreSQL, which is a code change (the data layer is synchronous `node:sqlite`).
 
 ## How the main rules are enforced
 

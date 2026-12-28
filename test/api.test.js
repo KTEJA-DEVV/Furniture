@@ -221,3 +221,10 @@ test('clean URLs serve the app shell; unknown paths and traversal do not', async
   assert.equal((await app.client().get('/unit/abc')).status, 404);
   assert.equal((await app.client().get('/admin/../server/db.js')).status === 200, false);
 });
+
+test('health check and first-run bootstrap', async () => {
+  const h = await app.client().get('/healthz');
+  assert.equal(h.status, 200); assert.equal(h.json.ok, true);
+  const { ensureBootstrap } = await import('../server/bootstrap.js');
+  assert.equal(ensureBootstrap({ email: 'x@y.com', password: 'Strong123' }), false, 'does nothing when users already exist');
+});
