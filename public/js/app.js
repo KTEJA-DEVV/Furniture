@@ -62,7 +62,9 @@ async function showLogin(message) {
   if (!portal) return showChooser();
   let unit = null;
   if (portal === 'unit') {
-    unit = await get(`/api/public/unit/${unitId}`).catch(() => null);
+    let down = false;
+    unit = await get(`/api/public/unit/${unitId}`).catch((e) => { down = e.status === undefined; return null; });
+    if (down) return showServerDown();
     if (!unit) return showChooser('That unit does not exist.');
   }
   const demo = ['localhost', '127.0.0.1'].includes(location.hostname);
@@ -89,12 +91,22 @@ async function showLogin(message) {
     try {
       await post('/api/auth/login', { email: f.email.value, password: f.password.value, portal, unit_id: unitId ?? undefined });
       await boot();
-    } catch (err) { mount($('#login-err'), html`<div class="alert">${err.message}</div>`); btn.disabled = false; }
+    } catch (err) { mount($('#login-err'), html`<div class="alert">${err.status === undefined ? 'Cannot reach the server. Make sure it is running (npm start) and that you opened this page from it.' : err.message}</div>`); btn.disabled = false; }
   };
 }
 
+function showServerDown() {
+  mount(root, html`<div class="login-form" style="min-height:100vh"><div class="box"><h2 style="font-size:26px">Cannot reach the server</h2>
+    <div class="alert" style="margin-top:14px">This page is open, but the LuxeHome application server is not answering.</div>
+    <p class="muted">The app needs its Node server, so it will not work from a file preview or a static host. Start it and open it from there:</p>
+    <pre style="background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto">npm run seed   # first time only\nnpm start</pre>
+    <p class="muted">Then go to <b>http://localhost:3000</b> (owner: <b>/admin</b>, units: <b>/unit/1</b> to <b>/unit/5</b>).</p>
+    <button class="btn" onclick="location.reload()">Try again</button></div></div>`);
+}
+
 async function showChooser(message) {
-  const units = await get('/api/public/units').catch(() => []);
+  const units = await get('/api/public/units').catch(() => null);
+  if (!units) return showServerDown();
   mount(root, html`<div class="login-wrap"><div class="login-art"><div class="brand"><div class="brand-mark">L</div><div><div class="brand-name">LuxeHome</div><div class="brand-sub">Inventory Suite</div></div></div>
     <div><h1>Choose where you are signing in.</h1><p>Owners use the admin portal. Each unit has its own login and sees only its own stock.</p></div><div></div></div>
     <div class="login-form"><div class="box"><h2 style="font-size:28px">Sign in</h2>${message ? html`<div class="alert" style="margin-top:14px">${message}</div>` : ''}

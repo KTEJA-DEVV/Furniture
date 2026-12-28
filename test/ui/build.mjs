@@ -59,9 +59,11 @@ const F = window.__FIXTURES[q.get('role') === 'branch' ? 'branch' : 'admin'];
 // the app reads window.__testPath instead of location when running from file://
 window.__testPath = q.get('path') || (q.get('role') === 'branch' ? '/unit/2/dashboard' : '/admin/dashboard');
 const anon = q.get('anon') === '1';
+const down = q.get('down') === '1';
 const UNITS = [1, 2, 3, 4, 5].map((i) => ({ id: i, name: 'Unit ' + i, code: 'U' + i }));
 window.__calls = [];
 window.fetch = async (url, opts = {}) => {
+  if (down) throw new TypeError('Failed to fetch');
   const u = new URL(url, 'http://x');
   window.__calls.push((opts.method || 'GET') + ' ' + u.pathname + u.search);
   const ok = (b) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(b)) });
