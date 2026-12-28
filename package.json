@@ -1,0 +1,13 @@
+{
+  "name": "luxehome-inventory",
+  "version": "1.0.0",
+  "description": "Multi-branch furniture inventory & management system (dependency-free Node 22+/24 build on node:sqlite)",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning server/index.js",
+    "seed": "node --disable-warning=ExperimentalWarning server/seed.js --reset",
+    "test": "node --disable-warning=ExperimentalWarning --test --test-concurrency=1 test/*.test.js"
+  }
+}
