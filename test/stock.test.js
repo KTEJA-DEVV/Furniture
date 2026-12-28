@@ -171,3 +171,17 @@ test('daily snapshot is generated once and stored', () => {
 });
 
 test('ledger equals on-hand stock after all of the above', () => assert.ok(ledgerOk()));
+
+test('cancel rules: sending manager, receiving unit and admin may cancel before dispatch; nobody after; outsiders never', () => {
+  stockIn(mgr(1), 1, { qty: 5, variant_id: K });
+  const mk = () => tr.createTransfer(mgr(1), { mode: 'send', to_branch_id: 2, items: [{ variant_id: K, qty: 1 }] });
+  const a = mk(); tr.cancelTransfer(mgr(1), a.id);                                  // sender cancels own send
+  const b = mk(); tr.cancelTransfer(mgr(2), b.id);                                  // receiver declines
+  const c = mk(); tr.cancelTransfer(admin, c.id);                                   // admin
+  const d = mk(); rejects(() => tr.cancelTransfer(mgr(3), d.id), 404);              // outsider cannot even see it
+  tr.dispatchTransfer(mgr(1), d.id);
+  rejects(() => tr.cancelTransfer(mgr(1), d.id), 409); rejects(() => tr.cancelTransfer(mgr(2), d.id), 409);
+  tr.receiveTransfer(mgr(2), d.id);
+  assert.equal(tr.getTransfer(admin, a.id).status, 'cancelled');
+  assert.ok(ledgerOk());
+});

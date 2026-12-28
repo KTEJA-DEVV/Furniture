@@ -192,8 +192,10 @@ export function cancelTransfer(user, id, at = new Date()) {
   return tx(() => {
     const t = loadTransfer(id);
     assertVisible(user, t);
-    if (!isAdmin(user) && user.branch_id !== t.to_branch_id) throw new HttpError(403, 'Only the requesting branch or the admin can cancel');
-    if (!isAdmin(user) && !can(user, 'transfer.request')) throw new HttpError(403, 'Not allowed');
+    // Either side may cancel before dispatch: the receiving unit (needs transfer.request) or the sending unit's manager (needs transfer.manage).
+    const receiver = user.branch_id === t.to_branch_id && can(user, 'transfer.request');
+    const sender = user.branch_id === t.from_branch_id && can(user, 'transfer.manage');
+    if (!isAdmin(user) && !receiver && !sender) throw new HttpError(403, 'Only the sending manager, the receiving unit or the admin can cancel');
     return step(user, id, 'cancel', { from: ['pending', 'approved'], to: 'cancelled' }, at);
   });
 }
