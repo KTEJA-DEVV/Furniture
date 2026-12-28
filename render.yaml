@@ -1,0 +1,21 @@
+# Render blueprint: a long-running Node (Docker) service with a persistent disk.
+# A persistent disk requires a paid instance type (starter or above).
+services:
+  - type: web
+    name: luxehome-inventory
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    disk:
+      name: data
+      mountPath: /data
+      sizeGB: 1
+    envVars:
+      - key: BUSINESS_TZ
+        value: Asia/Kolkata
+      - key: REPORT_TIME
+        value: "21:00"
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false

@@ -6,6 +6,16 @@ import { send, readJson, parseCookies, sessionCookie, serveFile } from './http.j
 import { userFromToken } from './auth.js';
 import { matchRoute, guard } from './routes.js';
 import { startScheduler } from './scheduler.js';
+import { ensureBootstrap } from './bootstrap.js';
+
+/** Behind a reverse proxy (Render, Fly, nginx) the socket address is the proxy; use the address it appended. */
+function clientIp(req) {
+  if (config.trustProxy) {
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (xff.length) return xff[xff.length - 1];
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
 
 const MUTATING = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -23,7 +33,7 @@ async function handleApi(req, res, url) {
   guard(user, route.opts);
   const body = MUTATING.has(req.method) ? await readJson(req) : {};
   const query = Object.fromEntries(url.searchParams);
-  const ip = req.socket.remoteAddress || 'unknown';
+  const ip = clientIp(req);
   const result = await route.handler({ req, user, token, params, query, body, ip });
 
   if (result?.__raw) {
@@ -42,6 +52,7 @@ export function createServer() {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     try {
+      if (url.pathname === '/healthz') { get('SELECT 1'); return send(res, 200, { ok: true }); }
       if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       if (url.pathname.startsWith('/uploads/')) return serveFile(res, config.uploadDir, url.pathname.slice('/uploads/'.length));
@@ -59,7 +70,8 @@ export function createServer() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  if (!get('SELECT COUNT(*) c FROM users').c) console.warn('No users found. Run "npm run seed" to load demo data or create an admin first.');
+  if (ensureBootstrap({ email: config.adminEmail, password: config.adminPassword })) console.log(`Created the five units and the admin account ${config.adminEmail}.`);
+  if (!get('SELECT COUNT(*) c FROM users').c) console.warn('No users found. Set ADMIN_EMAIL and ADMIN_PASSWORD to create the first admin, or run "npm run seed" for demo data.');
   const server = createServer();
   server.listen(config.port, () => console.log(`LuxeHome Inventory running on http://localhost:${config.port}`));
   startScheduler();
