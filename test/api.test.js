@@ -213,7 +213,7 @@ test('unit can send stock to another unit: starts approved, completes through di
 });
 
 test('clean URLs serve the app shell; unknown paths and traversal do not', async () => {
-  for (const p of ['/', '/admin', '/admin/inventory', '/unit/1', '/unit/3/stock-in']) {
+  for (const p of ['/', '/login', '/admin', '/admin/inventory', '/unit/1', '/unit/3/stock-in']) {
     const r = await app.client().get(p);
     assert.equal(r.status, 200, p);
     assert.match(r.buf.toString(), /<div id="app">/);
