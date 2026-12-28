@@ -64,11 +64,22 @@ const event = (id, status, user, note, at) =>
 
 export function createTransfer(user, b, at = new Date()) {
   if (!can(user, 'transfer.request')) throw new HttpError(403, 'You are not allowed to request transfers');
-  const to = isAdmin(user) ? v.int(b.to_branch_id, 'Destination branch') : user.branch_id;
-  if (!isAdmin(user) && b.to_branch_id != null && Number(b.to_branch_id) !== user.branch_id) {
-    throw new HttpError(403, 'You can only request stock for your own branch');
+  // mode "request": the requesting (destination) unit asks another unit for stock.
+  // mode "send":    the sending (source) unit offers stock to another unit; its own manager authorises it, so it starts approved.
+  const send = b.mode === 'send';
+  if (send && !isAdmin(user) && !can(user, 'transfer.manage')) throw new HttpError(403, 'Only managers can send stock to another unit');
+  let from; let to;
+  if (send) {
+    from = isAdmin(user) ? v.int(b.from_branch_id, 'Source branch') : user.branch_id;
+    to = v.int(b.to_branch_id, 'Destination branch');
+    if (!isAdmin(user) && b.from_branch_id != null && Number(b.from_branch_id) !== user.branch_id) throw new HttpError(403, 'You can only send stock from your own unit');
+  } else {
+    to = isAdmin(user) ? v.int(b.to_branch_id, 'Destination branch') : user.branch_id;
+    if (!isAdmin(user) && b.to_branch_id != null && Number(b.to_branch_id) !== user.branch_id) {
+      throw new HttpError(403, 'You can only request stock for your own branch');
+    }
+    from = v.int(b.from_branch_id, 'Source branch');
   }
-  const from = v.int(b.from_branch_id, 'Source branch');
   if (from === to) throw new HttpError(400, 'Source and destination branch must differ');
   const items = v.arr(b.items, 'items', { max: 50 }).map((it, i) => ({
     variantId: v.int(it.variant_id, `Item ${i + 1} product`), qty: v.int(it.qty, `Item ${i + 1} quantity`, { max: 100000 }),
@@ -91,9 +102,16 @@ export function createTransfer(user, b, at = new Date()) {
     run('UPDATE stock_transfers SET ref=? WHERE id=?', ref, id);
     for (const it of items) run('INSERT INTO stock_transfer_items (transfer_id, variant_id, qty) VALUES (?,?,?)', id, it.variantId, it.qty);
     event(id, 'pending', user, note, at);
-    logActivity(user, 'transfer.requested', { entity: 'transfer', entityId: ref, branchId: to, at, details: { from: branchName(from), to: branchName(to), lines: items.length } });
-    notify({ type: 'transfer_request', title: `Transfer request ${ref}`, body: `${branchName(to)} requests stock from ${branchName(from)}`,
-      link: `#/transfers?id=${id}`, branchId: from, at });
+    logActivity(user, send ? 'transfer.send_created' : 'transfer.requested', { entity: 'transfer', entityId: ref, branchId: send ? from : to, at, details: { from: branchName(from), to: branchName(to), lines: items.length } });
+    if (send) {
+      run(`UPDATE stock_transfers SET status='approved', approved_by=?, approved_at=?, updated_at=? WHERE id=?`, user.id, nowISO(at), nowISO(at), id);
+      event(id, 'approved', user, 'Sender authorised the transfer', at);
+      logActivity(user, 'transfer.approved', { entity: 'transfer', entityId: ref, branchId: from, at, details: { auto: 'sender-initiated' } });
+      notify({ type: 'transfer_approved', title: `Incoming transfer ${ref}`, body: `${branchName(from)} will send you stock`, link: `#/transfers?id=${id}`, branchId: to, at });
+    } else {
+      notify({ type: 'transfer_request', title: `Transfer request ${ref}`, body: `${branchName(to)} requests stock from ${branchName(from)}`,
+        link: `#/transfers?id=${id}`, branchId: from, at });
+    }
     return { id, ref };
   });
 }
@@ -174,8 +192,10 @@ export function cancelTransfer(user, id, at = new Date()) {
   return tx(() => {
     const t = loadTransfer(id);
     assertVisible(user, t);
-    if (!isAdmin(user) && user.branch_id !== t.to_branch_id) throw new HttpError(403, 'Only the requesting branch or the admin can cancel');
-    if (!isAdmin(user) && !can(user, 'transfer.request')) throw new HttpError(403, 'Not allowed');
+    // Either side may cancel before dispatch: the receiving unit (needs transfer.request) or the sending unit's manager (needs transfer.manage).
+    const receiver = user.branch_id === t.to_branch_id && can(user, 'transfer.request');
+    const sender = user.branch_id === t.from_branch_id && can(user, 'transfer.manage');
+    if (!isAdmin(user) && !receiver && !sender) throw new HttpError(403, 'Only the sending manager, the receiving unit or the admin can cancel');
     return step(user, id, 'cancel', { from: ['pending', 'approved'], to: 'cancelled' }, at);
   });
 }

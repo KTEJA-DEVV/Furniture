@@ -22,7 +22,7 @@ mk('Owner', 'owner@t.test', 1, null);
 for (let i = 1; i <= 5; i++) mk(`Mgr ${i}`, `m${i}@t.test`, 2, i);
 mk('Staff 1', 's1@t.test', 3, 1);
 
-export const userByEmail = (email) => auth.userFromToken(auth.login(email, 'Passw0rd!x', 'test').token);
+export const userByEmail = (email) => auth.userFromToken(auth.login(email, 'Passw0rd!x', 'test', email.startsWith('owner') ? 'admin' : 'unit', db.get('SELECT branch_id FROM users WHERE email=?', email).branch_id).token);
 export const admin = userByEmail('owner@t.test');
 export const mgr = (n) => userByEmail(`m${n}@t.test`);
 
@@ -52,7 +52,8 @@ export async function startServer() {
         return { status: res.status, headers: res.headers, buf, json: type.includes('json') ? JSON.parse(buf.toString()) : null };
       },
       get: (u) => c.req('GET', u), post: (u, b = {}) => c.req('POST', u, b), put: (u, b = {}) => c.req('PUT', u, b),
-      async login(email) { const r = await c.post('/api/auth/login', { email, password: 'Passw0rd!x' }); if (r.status !== 200) throw new Error('login failed'); return c; },
+      async login(email) { const u = db.get('SELECT branch_id FROM users WHERE email=?', email);
+        const r = await c.post('/api/auth/login', { email, password: 'Passw0rd!x', portal: u?.branch_id ? 'unit' : 'admin', unit_id: u?.branch_id }); if (r.status !== 200) throw new Error('login failed'); return c; },
     };
     return c;
   };

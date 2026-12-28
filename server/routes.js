@@ -46,7 +46,7 @@ export function guard(user, opts) {
 
 // ---- auth ------------------------------------------------------------------------------------------
 route('POST', '/api/auth/login', { public: true }, ({ body, ip }) => {
-  const r = auth.login(v.str(body.email, 'email', { max: 254 }), v.str(body.password, 'password', { max: 200 }), ip);
+  const r = auth.login(v.str(body.email, 'email', { max: 254 }), v.str(body.password, 'password', { max: 200 }), ip, body.portal, body.unit_id);
   return { user: r.user, __cookie: { token: r.token, expires: r.expires } };
 });
 route('POST', '/api/auth/logout', { public: true }, ({ user, token }) => { auth.logout(token, user); return { ok: true, __cookie: { token: '', expires: new Date(0) } }; });
@@ -58,6 +58,13 @@ route('POST', '/api/auth/password', ({ user, body }) => {
   adm.changeOwnPassword(user, body.next);
   return { ok: true };
 });
+
+route('GET', '/api/public/unit/:id', { public: true }, ({ params }) => {
+  const b = get('SELECT id, name, code FROM branches WHERE id=? AND active=1', Number(params.id));
+  if (!b) throw new HttpError(404, 'Unit not found');
+  return b;
+});
+route('GET', '/api/public/units', { public: true }, () => adm.branchLookup());
 
 // ---- reference data -------------------------------------------------------------------------------
 route('GET', '/api/branches', ({ user }) => adm.listBranches(user));

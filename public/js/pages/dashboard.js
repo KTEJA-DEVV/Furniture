@@ -1,4 +1,4 @@
-import { html, mount, $, $$, get, qs, state, isAdmin, num, money, moneyShort, statusPill, shortDay, ago, TYPE_LABEL, can } from '../lib.js';
+import { html, mount, $, $$, get, qs, state, isAdmin, num, money, moneyShort, statusPill, shortDay, ago, TYPE_LABEL, can, replaceLink } from '../lib.js';
 import { barChart, lineChart, donut, hbars, COLORS } from '../charts.js';
 import { openStockIn, openStockOut } from './stock.js';
 
@@ -10,7 +10,7 @@ export async function render(view, query) {
       ${can('stock.in') ? html`<button class="btn" id="b-in">+ Stock in</button>` : ''}${can('stock.out') ? html`<button class="btn primary" id="b-out">Record sale</button>` : ''}</div></div>
     <div id="dash"><div class="loading"><span class="spin"></span></div></div>`);
   const sel = $('#branch-sel');
-  if (sel) sel.onchange = () => { branch = sel.value; history.replaceState(null, '', `#/dashboard${branch === 'all' ? '' : `?branch_id=${branch}`}`); load(); };
+  if (sel) sel.onchange = () => { branch = sel.value; replaceLink(`#/dashboard${branch === 'all' ? '' : `?branch_id=${branch}`}`); load(); };
   if ($('#b-in')) $('#b-in').onclick = () => openStockIn({ branchId: isAdmin() ? null : state.user.branch_id, onDone: load });
   if ($('#b-out')) $('#b-out').onclick = () => openStockOut({ branchId: isAdmin() ? null : state.user.branch_id, onDone: load });
 

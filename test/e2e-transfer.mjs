@@ -11,7 +11,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 const client = () => { const c = { cookie: '', async call(m, u, b) { const r = await fetch(base + u, { method: m, headers: { ...(b ? { 'Content-Type': 'application/json' } : {}), Cookie: c.cookie }, body: b ? JSON.stringify(b) : undefined });
   const sc = r.headers.get('set-cookie'); if (sc) c.cookie = sc.split(';')[0]; return { status: r.status, json: await r.json().catch(() => null) }; },
   get: (u) => c.call('GET', u), post: (u, b = {}) => c.call('POST', u, b) }; return c; };
-const login = async (e, p) => { const c = client(); assert.equal((await c.post('/api/auth/login', { email: e, password: p })).status, 200); return c; };
+const login = async (e, p) => { const c = client(); const m = e.match(/^unit(\d)|^staff(\d)/); const unit = m && (m[1] || m[2]); assert.equal((await c.post('/api/auth/login', { email: e, password: p, portal: unit ? 'unit' : 'admin', unit_id: unit ? Number(unit) : undefined })).status, 200); return c; };
 const admin = await login('owner@luxehome.test', 'Admin@12345');
 const u = {}; for (let i = 1; i <= 5; i++) u[i] = await login(`unit${i}@luxehome.test`, 'Branch@12345');
 const staff = await login('staff2@luxehome.test', 'Staff@12345');
