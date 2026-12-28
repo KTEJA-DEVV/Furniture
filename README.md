@@ -10,8 +10,20 @@ Multi-branch furniture inventory and management system: 5 branch accounts plus o
 cd furniture-inventory
 npm run seed      # creates data/inventory.db with 30 days of demo history
 npm start         # http://localhost:3000
-npm test          # 26 tests: stock rules, transfers, reports, RBAC, exports
+npm test          # 30 tests: stock rules, transfers, reports, RBAC, separate logins, exports
 ```
+
+## URLs and logins
+
+| URL | Who | What |
+|---|---|---|
+| `/` | anyone | Portal chooser (Owner, Unit 1-5) |
+| `/admin`, `/admin/<page>` | owner only | Admin portal: all units, unit filter, low-stock alerts, daily movement reports |
+| `/unit/<id>`, `/unit/<id>/<page>` | that unit only | Unit portal: own stock, receive, sell, adjust, transfer |
+
+Each portal has its own sign-in page, and the server checks the portal on login: an admin cannot sign in at a unit page, a unit user cannot sign in at `/admin`, and a unit user can only sign in at their own `/unit/<id>`. Opening a URL that does not match your identity redirects you to your own home. The URL is only navigation: every API call is authorised from the server-side session, so changing a URL or an `?branch_id=` parameter never exposes another unit (it returns 403, and tests cover this).
+
+Unit managers can **request** stock from another unit or **send** stock to another unit. A sent transfer starts approved (the sender authorised it), stock leaves the sender on dispatch and enters the receiver when the receiver confirms.
 
 Demo logins (created by `npm run seed`):
 
@@ -53,7 +65,7 @@ Create branch users in **User Management**.
 - **Duplicates.** Stock forms send a `request_id` (retries return the original result). Invoice numbers are unique per branch for sales; a stock-in reference is unique per branch and product.
 - **Transfers** (`server/services/transfers.js`): pending → approved → dispatched → received (or rejected / cancelled). Stock leaves the source on *dispatch* and enters the destination on *receive*; in transit it is counted nowhere and shown separately. Each transition is a compare-and-set, so it cannot run twice. Source branch (or admin) approves/dispatches; destination branch (or admin) receives.
 - **Reports** reconcile: `closing = opening + received + returned + transfer in + corrections − sold − other removals − transfer out − damaged/missing`. A test verifies this.
-- **Access control.** Session cookie (`HttpOnly`, `SameSite=Strict`, token stored hashed), scrypt password hashing, login throttling, role permissions on every route, branch scoping enforced on the server (a branch user asking for another branch gets 403/404), JSON-only mutations, cross-origin mutation block, CSP and security headers.
+- **Access control.** Separate admin/unit logins, session cookie (`HttpOnly`, `SameSite=Strict`, token stored hashed), scrypt password hashing, login throttling, role permissions on every route, branch scoping enforced on the server (a branch user asking for another branch gets 403/404), JSON-only mutations, cross-origin mutation block, CSP and security headers.
 - **Notifications:** low/out of stock (when crossing the threshold), stock received, transfer request/approval/rejection/dispatch/receipt, pending receipts (daily reminder), and unusual adjustments (≥10 units, or ≥3 units and ≥30% of stock) to the admin.
 
 Definitions used on the dashboard: *Stock in* = purchases + returns + transfers in; *Stock out* = sales + removals + damaged/missing + transfers out; *Available stock* = on hand minus units reserved by approved, not yet dispatched transfers; *Inventory value* = quantity × latest purchase price.

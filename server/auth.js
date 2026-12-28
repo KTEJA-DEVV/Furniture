@@ -44,11 +44,15 @@ export function loadUser(row) {
 const USER_SQL = `SELECT u.id, u.name, u.email, u.branch_id, u.active, r.name role, r.label role_label, r.permissions, b.name branch_name
   FROM users u JOIN roles r ON r.id=u.role_id LEFT JOIN branches b ON b.id=u.branch_id`;
 
-export function login(email, password, ip) {
+export function login(email, password, ip, portal, unitId) {
+  if (!['admin', 'unit'].includes(portal)) throw new HttpError(400, 'portal must be "admin" or "unit"');
   const key = `${ip}|${String(email).toLowerCase()}`;
   if (lockState(key)) throw new HttpError(429, 'Too many failed attempts. Try again in a few minutes.');
   const row = get(`${USER_SQL.replace('u.active,', 'u.active, u.password_hash,')} WHERE u.email = ?`, String(email));
-  const ok = verifyPassword(String(password), row?.password_hash ?? DUMMY) && row && row.active;
+  const passwordOk = verifyPassword(String(password), row?.password_hash ?? DUMMY) && row && row.active;
+  // Separate logins: the admin portal only accepts admins; a unit portal only accepts users assigned to that exact unit.
+  const portalOk = row && (portal === 'admin' ? row.role === 'admin' : row.role !== 'admin' && row.branch_id === Number(unitId));
+  const ok = passwordOk && portalOk;
   if (!ok) {
     const a = attempts.get(key) ?? { n: 0, until: 0 };
     a.n++;

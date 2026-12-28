@@ -45,6 +45,8 @@ export function createServer() {
       if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url);
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       if (url.pathname.startsWith('/uploads/')) return serveFile(res, config.uploadDir, url.pathname.slice('/uploads/'.length));
+      // Clean app URLs (/, /admin/..., /unit/:id/...) all serve the single-page app; the API enforces access.
+      if (url.pathname === '/' || /^\/(admin|unit\/\d+)(\/[a-z-]*)?\/?$/.test(url.pathname)) return serveFile(res, config.publicDir, '/index.html');
       return serveFile(res, config.publicDir, url.pathname, { spaFallback: false });
     } catch (e) {
       if (e instanceof HttpError) return send(res, e.status, { error: e.message, details: e.details });

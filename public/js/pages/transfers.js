@@ -3,7 +3,7 @@ import { html, mount, $, $$, get, post, qs, state, isAdmin, can, uid, dataTable,
 export async function render(view, query) {
   let status = '';
   mount(view, html`<div class="page-head"><div><h1>${isAdmin() ? 'Stock transfers' : 'Transfer requests'}</h1><div class="sub">Request, approve, dispatch and receive stock between units. Stock only moves when it is dispatched and again when it is received.</div></div>
-    ${can('transfer.request') ? html`<button class="btn primary" id="new">+ New transfer request</button>` : ''}</div>
+    <div class="row">${!isAdmin() && can('transfer.manage') ? html`<button class="btn" id="send">Send stock to another unit</button>` : ''}${can('transfer.request') ? html`<button class="btn primary" id="new">+ ${isAdmin() ? 'New transfer' : 'Request stock'}</button>` : ''}</div></div>
     <div class="card"><div class="chips" style="margin-bottom:16px" id="chips">${[['', 'All'], ['pending', 'Pending'], ['approved', 'Approved'], ['dispatched', 'Dispatched'], ['received', 'Received'], ['rejected', 'Rejected'], ['cancelled', 'Cancelled']].map(([k, l]) => html`<button class="chip ${k === '' ? 'on' : ''}" data-s="${k}">${l}</button>`)}</div>
     <div id="tbl"></div></div>`);
 
@@ -18,6 +18,7 @@ export async function render(view, query) {
   }
   $$('#chips .chip').forEach((c) => { c.onclick = () => { status = c.dataset.s; $$('#chips .chip').forEach((x) => x.classList.toggle('on', x === c)); load(); }; });
   if ($('#new')) $('#new').onclick = () => newRequest(load);
+  if ($('#send')) $('#send').onclick = () => newRequest(load, 'send');
   await load();
   if (query.id) detail(Number(query.id));
 
@@ -80,15 +81,16 @@ function askReason() {
   });
 }
 
-function newRequest(done) {
+function newRequest(done, mode = 'request') {
+  const send = mode === 'send';
   let requestId = uid();
   const lines = [];
   const others = state.branches;
-  const m = modal({ title: 'New transfer request', size: 'lg', body: html`<form novalidate>
+  const m = modal({ title: send ? 'Send stock to another unit' : 'New transfer request', size: 'lg', body: html`<form novalidate>
     <div class="form-grid">
-      ${isAdmin() ? html`<div class="field"><label>Destination (receives stock)</label><select name="to_branch_id" required><option value="">Select…</option>${others.map((b) => html`<option value="${b.id}">${b.name}</option>`)}</select></div>`
+      ${send ? html`<div class="field"><label>From</label><input type="text" value="${state.user.branch_name}" disabled></div><div class="field"><label>Send to</label><select name="to_branch_id" required><option value="">Select unit…</option>${others.filter((b) => b.id !== state.user.branch_id).map((b) => html`<option value="${b.id}">${b.name}</option>`)}</select></div>` : isAdmin() ? html`<div class="field"><label>Destination (receives stock)</label><select name="to_branch_id" required><option value="">Select…</option>${others.map((b) => html`<option value="${b.id}">${b.name}</option>`)}</select></div>`
         : html`<div class="field"><label>Destination</label><input type="text" value="${state.user.branch_name}" disabled></div>`}
-      <div class="field"><label>Request stock from</label><select name="from_branch_id" required><option value="">Select branch…</option>${others.filter((b) => isAdmin() || b.id !== state.user.branch_id).map((b) => html`<option value="${b.id}">${b.name}</option>`)}</select></div>
+      ${send ? '' : html`<div class="field"><label>Request stock from</label><select name="from_branch_id" required><option value="">Select branch…</option>${others.filter((b) => isAdmin() || b.id !== state.user.branch_id).map((b) => html`<option value="${b.id}">${b.name}</option>`)}</select></div>`}
     </div><div id="lines"></div><button type="button" class="btn sm" id="addl">+ Add product</button>
     <div class="field" style="margin-top:14px"><label>Note (optional)</label><input type="text" name="note" maxlength="500" placeholder="Why is this needed?"></div>
     <div id="err"></div><button class="btn primary" type="submit">Submit request</button></form>` });
@@ -98,7 +100,7 @@ function newRequest(done) {
     row.innerHTML = '<div class="pk"></div><div class="row" style="justify-content:space-between;align-items:flex-end"><div class="field" style="margin:0;width:140px"><label>Quantity</label><input type="number" class="q" min="1" step="1" required></div><button type="button" class="btn sm danger rm">Remove</button></div>';
     $('#lines', m.el).appendChild(row);
     const line = { qty: $('.q', row), picked: null };
-    line.picker = variantPicker($('.pk', row), { branchId: () => (isAdmin() ? Number(f.from_branch_id.value) || null : null), label: `Product ${lines.length + 1}`, onPick: (r) => { line.picked = r; } });
+    line.picker = variantPicker($('.pk', row), { branchId: () => (send ? state.user.branch_id : isAdmin() ? Number(f.from_branch_id.value) || null : null), label: `Product ${lines.length + 1}`, onPick: (r) => { line.picked = r; } });
     $('.rm', row).onclick = () => { if (lines.length > 1) { lines.splice(lines.indexOf(line), 1); row.remove(); } };
     lines.push(line);
   };
@@ -109,9 +111,9 @@ function newRequest(done) {
     if (lines.some((l) => !l.picked)) return mount(err, html`<div class="alert">Choose a product for every line.</div>`);
     await busy($('button[type=submit]', f), async () => {
       try {
-        const r = await post('/api/transfers', { request_id: requestId, from_branch_id: Number(d.from_branch_id), to_branch_id: d.to_branch_id ? Number(d.to_branch_id) : undefined, note: d.note,
+        const r = await post('/api/transfers', { request_id: requestId, mode, from_branch_id: d.from_branch_id ? Number(d.from_branch_id) : undefined, to_branch_id: d.to_branch_id ? Number(d.to_branch_id) : undefined, note: d.note,
           items: lines.map((l) => ({ variant_id: l.picked.variant_id, qty: Number(l.qty.value) })) });
-        toast(`Request ${r.ref} submitted`, 'success'); m.close(); done?.();
+        toast(send ? `Transfer ${r.ref} created. Dispatch it when the stock leaves.` : `Request ${r.ref} submitted`, 'success'); m.close(); done?.();
       } catch (ex) { mount(err, html`<div class="alert">${ex.message}</div>`); }
     });
   };

@@ -10,8 +10,8 @@ test('unauthenticated access is blocked; login/logout work; bad credentials are 
   const c = app.client();
   assert.equal((await c.get('/api/inventory')).status, 401);
   assert.equal((await c.get('/api/dashboard')).status, 401);
-  assert.equal((await c.post('/api/auth/login', { email: 'owner@t.test', password: 'wrong' })).status, 401);
-  const ok = await c.post('/api/auth/login', { email: 'owner@t.test', password: 'Passw0rd!x' });
+  assert.equal((await c.post('/api/auth/login', { email: 'owner@t.test', password: 'wrong', portal: 'admin' })).status, 401);
+  const ok = await c.post('/api/auth/login', { email: 'owner@t.test', password: 'Passw0rd!x', portal: 'admin' });
   assert.equal(ok.status, 200);
   assert.match(ok.headers.get('set-cookie'), /HttpOnly; SameSite=Strict/);
   assert.equal(ok.json.user.role, 'admin');
@@ -24,8 +24,8 @@ test('unauthenticated access is blocked; login/logout work; bad credentials are 
 
 test('login is throttled after repeated failures', async () => {
   const c = app.client();
-  for (let i = 0; i < 5; i++) await c.post('/api/auth/login', { email: 'm5@t.test', password: 'nope' });
-  assert.equal((await c.post('/api/auth/login', { email: 'm5@t.test', password: 'Passw0rd!x' })).status, 429);
+  for (let i = 0; i < 5; i++) await c.post('/api/auth/login', { email: 'm5@t.test', password: 'nope', portal: 'unit', unit_id: 5 });
+  assert.equal((await c.post('/api/auth/login', { email: 'm5@t.test', password: 'Passw0rd!x', portal: 'unit', unit_id: 5 })).status, 429);
 });
 
 test('POST requires JSON and rejects cross-origin requests', async () => {
@@ -161,10 +161,63 @@ test('admin user management: create user, branch lock, last-admin protection', a
   assert.equal((await admin.post('/api/users', { name: 'X', email: 'new@t.test', password: 'Secret123', role_id: 2, branch_id: 4 })).status, 409);
   assert.equal((await admin.post('/api/users', { name: 'X', email: 'weak@t.test', password: 'short', role_id: 2, branch_id: 4 })).status, 400);
   assert.equal((await admin.post('/api/users', { name: 'X', email: 'nb@t.test', password: 'Secret123', role_id: 2 })).status, 400);
-  const nu = await app.client().post('/api/auth/login', { email: 'new@t.test', password: 'Secret123' });
+  const nu = await app.client().post('/api/auth/login', { email: 'new@t.test', password: 'Secret123', portal: 'unit', unit_id: 4 });
   assert.equal(nu.json.user.branch_id, 4);
   const me = (await admin.get('/api/auth/me')).json.user;
   assert.equal((await admin.put(`/api/users/${me.id}`, { name: me.name, email: me.email, role_id: 2, branch_id: 1 })).status, 409);
   const log = (await admin.get('/api/activity?action=user.created')).json;
   assert.ok(log.length >= 1);
+});
+
+test('separate logins: admin portal is admin-only, a unit portal accepts only that unit', async () => {
+  const login = (email, portal, unit_id) => app.client().post('/api/auth/login', { email, password: 'Passw0rd!x', portal, unit_id });
+  assert.equal((await login('owner@t.test', 'admin')).status, 200);
+  assert.equal((await login('m1@t.test', 'admin')).status, 401, 'unit user cannot use the admin login');
+  assert.equal((await login('owner@t.test', 'unit', 1)).status, 401, 'admin cannot use a unit login');
+  assert.equal((await login('m1@t.test', 'unit', 1)).status, 200);
+  assert.equal((await login('m1@t.test', 'unit', 2)).status, 401, 'unit 1 user cannot sign in at unit 2');
+  assert.equal((await login('m1@t.test', undefined)).status, 400, 'portal is required');
+  assert.equal((await app.client().get('/api/public/unit/3')).json.name, 'Unit 3');
+  assert.equal((await app.client().get('/api/public/unit/99')).status, 404);
+});
+
+test('a unit session can never read another unit or admin data, whatever the URL', async () => {
+  const m3 = await app.client().login('m3@t.test');
+  for (const url of ['/api/inventory?branch_id=1', '/api/dashboard?branch_id=1', '/api/reports?preset=today&branch_id=1', '/api/transactions?branch_id=1', '/api/export/inventory?format=csv&branch_id=1']) {
+    assert.equal((await m3.get(url)).status, 403, url);
+  }
+  for (const url of ['/api/users', '/api/activity', '/api/analytics', '/api/settings']) assert.equal((await m3.get(url)).status, 403, url);
+  assert.ok((await m3.get('/api/inventory')).json.every((r) => r.branch_id === 3));
+  assert.ok((await m3.get('/api/reports?preset=last30')).json.branches.every((b) => b.branch_id === 3));
+});
+
+test('unit can send stock to another unit: starts approved, completes through dispatch and receive', async () => {
+  const m1 = await app.client().login('m1@t.test');
+  const m4 = await app.client().login('m4@t.test');
+  const s1 = await app.client().login('s1@t.test');
+  assert.equal((await m1.post('/api/stock/in', { variant_id: K, qty: 6, purchase_price: 100, supplier_id: supplierId, reference: 'SEND-IN' })).status, 200);
+  const qty = (b) => db.get('SELECT qty FROM branch_inventory WHERE variant_id=? AND branch_id=?', K, b).qty;
+  const a1 = qty(1); const a4 = qty(4);
+  assert.equal((await s1.post('/api/transfers', { mode: 'send', to_branch_id: 4, items: [{ variant_id: K, qty: 1 }] })).status, 403, 'staff cannot send');
+  assert.equal((await m1.post('/api/transfers', { mode: 'send', from_branch_id: 2, to_branch_id: 4, items: [{ variant_id: K, qty: 1 }] })).status, 403, 'cannot send from another unit');
+  assert.equal((await m1.post('/api/transfers', { mode: 'send', to_branch_id: 1, items: [{ variant_id: K, qty: 1 }] })).status, 400);
+  const t = await m1.post('/api/transfers', { mode: 'send', to_branch_id: 4, items: [{ variant_id: K, qty: 2 }] });
+  assert.equal(t.status, 200);
+  assert.equal((await m1.get(`/api/transfers/${t.json.id}`)).json.status, 'approved');
+  assert.equal(qty(1), a1, 'no movement until dispatch');
+  assert.equal((await m4.post(`/api/transfers/${t.json.id}/dispatch`)).status, 403);
+  assert.equal((await m1.post(`/api/transfers/${t.json.id}/dispatch`)).status, 200);
+  assert.equal(qty(1), a1 - 2);
+  assert.equal((await m4.post(`/api/transfers/${t.json.id}/receive`)).status, 200);
+  assert.equal(qty(4), a4 + 2);
+});
+
+test('clean URLs serve the app shell; unknown paths and traversal do not', async () => {
+  for (const p of ['/', '/admin', '/admin/inventory', '/unit/1', '/unit/3/stock-in']) {
+    const r = await app.client().get(p);
+    assert.equal(r.status, 200, p);
+    assert.match(r.buf.toString(), /<div id="app">/);
+  }
+  assert.equal((await app.client().get('/unit/abc')).status, 404);
+  assert.equal((await app.client().get('/admin/../server/db.js')).status === 200, false);
 });

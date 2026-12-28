@@ -37,8 +37,8 @@ const server = createServer();
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-async function snapshot(email, password) {
-  const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+async function snapshot(email, password, portal, unit_id) {
+  const login = await fetch(`${base}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, portal, unit_id }) });
   const cookie = login.headers.get('set-cookie').split(';')[0];
   const get = async (p) => { const r = await fetch(base + p, { headers: { Cookie: cookie } }); if (!r.ok) return { __status: r.status, error: (await r.json()).error }; return r.json(); };
   const F = {};
@@ -49,19 +49,29 @@ async function snapshot(email, password) {
   for (const t of F['/api/transfers'].slice(0, 8)) F[`/api/transfers/${t.id}`] = await get(`/api/transfers/${t.id}`);
   return F;
 }
-const fixtures = { admin: await snapshot('owner@luxehome.test', 'Admin@12345'), branch: await snapshot('unit2@luxehome.test', 'Branch@12345') };
+const fixtures = { admin: await snapshot('owner@luxehome.test', 'Admin@12345', 'admin'), branch: await snapshot('unit2@luxehome.test', 'Branch@12345', 'unit', 2) };
 server.close();
 fs.writeFileSync(path.join(out, 'fixtures.js'), `window.__FIXTURES = ${JSON.stringify(fixtures)};`);
 
 fs.writeFileSync(path.join(out, 'shim.js'), `
-const F = window.__FIXTURES[new URLSearchParams(location.search).get('role') || 'admin'];
+const q = new URLSearchParams(location.search);
+const F = window.__FIXTURES[q.get('role') === 'branch' ? 'branch' : 'admin'];
+// the app reads window.__testPath instead of location when running from file://
+window.__testPath = q.get('path') || (q.get('role') === 'branch' ? '/unit/2/dashboard' : '/admin/dashboard');
+const anon = q.get('anon') === '1';
+const UNITS = [1, 2, 3, 4, 5].map((i) => ({ id: i, name: 'Unit ' + i, code: 'U' + i }));
 window.__calls = [];
 window.fetch = async (url, opts = {}) => {
   const u = new URL(url, 'http://x');
   window.__calls.push((opts.method || 'GET') + ' ' + u.pathname + u.search);
+  const ok = (b) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(b)) });
+  const fail = (s, m) => ({ ok: false, status: s, json: async () => ({ error: m }) });
+  if (u.pathname === '/api/public/units') return ok(UNITS);
+  if (u.pathname.startsWith('/api/public/unit/')) return ok(UNITS[Number(u.pathname.split('/').pop()) - 1]);
+  if (anon && u.pathname === '/api/auth/me') return fail(401, 'Please sign in');
   const body = (opts.method && opts.method !== 'GET') ? { ok: true, id: 1, ref: 'TR-TEST', sku: 'X', new_qty: 1, prev_qty: 0, total: 0 } : F[u.pathname];
-  if (body === undefined || body.__status) return { ok: false, status: body?.__status || 404, json: async () => ({ error: body?.error || 'no fixture for ' + u.pathname }) };
-  return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) };
+  if (body === undefined || body.__status) return fail(body?.__status || 404, body?.error || 'no fixture for ' + u.pathname);
+  return ok(body);
 };`);
 fs.writeFileSync(path.join(out, 'index.html'), `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="../../../public/css/app.css"></head><body><div id="app"></div><div id="toasts"></div>

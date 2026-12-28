@@ -1,4 +1,4 @@
-import { html, mount, $, $$, get, post, ago, isAdmin } from '../lib.js';
+import { html, mount, $, $$, get, post, ago, isAdmin, go } from '../lib.js';
 
 const KIND = {
   low_stock: ['warn', '!'], out_of_stock: ['neg', '×'], stock_received: ['pos', '+'], transfer_request: ['neu', '⇄'], transfer_approved: ['pos', '✓'], transfer_rejected: ['neg', '×'],
@@ -21,7 +21,7 @@ export async function render(view) {
       el.onclick = async () => {
         await post('/api/notifications/read', { ids: [Number(el.dataset.id)] });
         window.dispatchEvent(new Event('notifications-changed'));
-        if (el.dataset.link) location.hash = el.dataset.link; else load();
+        if (el.dataset.link) go(el.dataset.link); else load();
       };
     });
   }

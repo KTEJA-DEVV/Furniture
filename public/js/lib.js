@@ -15,7 +15,10 @@ export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 // ---- global state ----
-export const state = { user: null, settings: { currency_symbol: '₹', company_name: 'LuxeHome' }, categories: [], branches: [], onUnauthorized: () => {} };
+export const state = { navigate: (h) => { location.href = h; }, replaceLink: () => {}, user: null, settings: { currency_symbol: '₹', company_name: 'LuxeHome' }, categories: [], branches: [], onUnauthorized: () => {} };
+/** Internal navigation. Accepts '#/page?x=1' (page-relative); app.js maps it to /admin/... or /unit/:id/... */
+export const go = (h) => state.navigate(h);
+export const replaceLink = (h) => state.replaceLink(h);
 export const isAdmin = () => state.user?.role === 'admin';
 export const can = (p) => state.user && (state.user.permissions.includes('*') || state.user.permissions.includes(p));
 
