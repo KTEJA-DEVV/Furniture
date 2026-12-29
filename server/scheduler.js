@@ -1,4 +1,5 @@
 import { config } from './config.js';
+import { isPg, run } from './db.js';
 import { localDay, localTime, addDays, notify, branchName } from './services/common.js';
 import { generateDailyReports, snapshotExists, hasTransactions } from './services/reports.js';
 import { pendingReceipts } from './services/transfers.js';
@@ -11,30 +12,33 @@ import { purgeExpiredSessions } from './auth.js';
  *  - on start-up / next tick, back-fills any missed day in the last 7 days that had activity
  *  - after REPORT_TIME, takes a database backup (once per day) and reminds about unreceived transfers
  */
-export function runScheduledJobs(now = new Date()) {
+export async function runScheduledJobs(now = new Date(), { force = false } = {}) {
   const today = localDay(now);
   const done = [];
   for (let i = 7; i >= 1; i--) {
     const d = addDays(today, -i);
-    if (!snapshotExists(d) && hasTransactions(d)) { generateDailyReports(d); done.push(`report ${d}`); }
+    if (!await snapshotExists(d) && await hasTransactions(d)) { await generateDailyReports(d); done.push(`report ${d}`); }
   }
-  if (localTime(now) >= config.reportTime && !snapshotExists(today)) {
-    generateDailyReports(today);
+  if ((force || localTime(now) >= config.reportTime) && !await snapshotExists(today)) {
+    await generateDailyReports(today);
     done.push(`report ${today}`);
-    for (const t of pendingReceipts()) {
-      notify({ type: 'pending_receipt', title: `Transfer ${t.ref} awaiting receipt`, body: `Dispatched stock has not been confirmed by ${branchName(t.to_branch_id)}`,
+    for (const t of await pendingReceipts()) {
+      await notify({ type: 'pending_receipt', title: `Transfer ${t.ref} awaiting receipt`, body: `Dispatched stock has not been confirmed by ${await branchName(t.to_branch_id)}`,
         link: `#/transfers?id=${t.id}`, branchId: t.to_branch_id, dedupeKey: `pending_receipt:${t.id}:${today}` });
     }
-    try { createBackup(); done.push('backup'); } catch (e) { console.error('Backup failed:', e.message); }
+    if (!isPg) { // PostgreSQL backups are the provider's job
+      try { await createBackup(); done.push('backup'); } catch (e) { console.error('Backup failed:', e.message); }
+    }
   }
-  purgeExpiredSessions();
+  await purgeExpiredSessions();
+  await run('DELETE FROM idempotency_keys WHERE created_at < ?', new Date(now.getTime() - 7 * 86400000).toISOString());
   return done;
 }
 
 export function startScheduler() {
-  const tick = () => {
+  const tick = async () => {
     try {
-      const done = runScheduledJobs();
+      const done = await runScheduledJobs();
       if (done.length) console.log(`[scheduler] ${done.join(', ')}`);
     } catch (e) { console.error('[scheduler] failed:', e); }
   };

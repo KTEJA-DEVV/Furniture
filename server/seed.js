@@ -13,9 +13,20 @@ if (!reset && !bootstrap) {
   console.error('Specify --reset (demo data) or --bootstrap EMAIL PASSWORD (empty production setup).');
   process.exit(1);
 }
-if (reset && config.dbPath !== ':memory:') for (const suffix of ['', '-wal', '-shm']) fs.rmSync(config.dbPath + suffix, { force: true });
+if (reset && !config.databaseUrl && config.dbPath !== ':memory:') for (const suffix of ['', '-wal', '-shm']) fs.rmSync(config.dbPath + suffix, { force: true });
+if (reset && config.databaseUrl) {
+  if (process.env.CONFIRM_RESET !== 'yes') {
+    console.error('Refusing to wipe a PostgreSQL database. Re-run with CONFIRM_RESET=yes if you really want to replace ALL data with demo data.');
+    process.exit(1);
+  }
+  const pg = (await import('pg')).default;
+  const c = new pg.Client({ connectionString: config.databaseUrl });
+  await c.connect();
+  await c.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  await c.end();
+}
 
-const { db, get, run } = await import('./db.js');
+const { get, all, run, insert, isPg, closeDb } = await import('./db.js');
 const { hashPassword, validatePassword } = await import('./auth.js');
 const { nowISO, localDay, addDays, notify } = await import('./services/common.js');
 const inv = await import('./services/inventory.js');
@@ -23,7 +34,7 @@ const tr = await import('./services/transfers.js');
 const prod = await import('./services/products.js');
 const rep = await import('./services/reports.js');
 
-if (get('SELECT COUNT(*) c FROM users').c > 0) {
+if ((await get('SELECT COUNT(*) AS c FROM users')).c > 0) {
   console.error('Database already contains users. Use --reset to start over.');
   process.exit(1);
 }
@@ -36,18 +47,18 @@ const BRANCHES = [
   ['U5', 'Unit 5', 'Lakeview Plaza', '+91 90000 00005'],
 ];
 for (const [code, name, address, phone] of BRANCHES) {
-  run('INSERT INTO branches (code,name,address,phone,active,created_at) VALUES (?,?,?,?,1,?)', code, name, address, phone, nowISO());
+  await run('INSERT INTO branches (code,name,address,phone,active,created_at) VALUES (?,?,?,?,1,?)', code, name, address, phone, nowISO());
 }
 
-const addUser = (name, email, pw, roleId, branchId) => Number(run(
+const addUser = (name, email, pw, roleId, branchId) => insert(
   'INSERT INTO users (name,email,password_hash,role_id,branch_id,active,created_at) VALUES (?,?,?,?,?,1,?)',
-  name, email, hashPassword(pw), roleId, branchId, nowISO()).lastInsertRowid);
+  name, email, hashPassword(pw), roleId, branchId, nowISO());
 
 if (bootstrap) {
   const [email, password] = args.slice(args.indexOf('--bootstrap') + 1);
   if (!email || !password) { console.error('Usage: node server/seed.js --bootstrap EMAIL PASSWORD'); process.exit(1); }
   validatePassword(password);
-  addUser('Owner', email.toLowerCase(), password, 1, null);
+  await addUser('Owner', email.toLowerCase(), password, 1, null);
   console.log(`Created 5 branches and admin ${email}. Add branch users from User Management.`);
   process.exit(0);
 }
@@ -56,16 +67,16 @@ if (bootstrap) {
 const ADMIN_PW = 'Admin@12345';
 const BRANCH_PW = 'Branch@12345';
 const STAFF_PW = 'Staff@12345';
-const adminId = addUser('Anita Rao (Owner)', 'owner@luxehome.test', ADMIN_PW, 1, null);
-const managers = BRANCHES.map((_, i) => addUser(`Unit ${i + 1} Manager`, `unit${i + 1}@luxehome.test`, BRANCH_PW, 2, i + 1));
-addUser('Unit 1 Sales Staff', 'staff1@luxehome.test', STAFF_PW, 3, 1);
-addUser('Unit 2 Sales Staff', 'staff2@luxehome.test', STAFF_PW, 3, 2);
-const userObj = (id) => {
-  const r = get(`SELECT u.id, u.name, u.email, u.branch_id, r.name role, r.label role_label, r.permissions FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?`, id);
+const adminId = await addUser('Anita Rao (Owner)', 'owner@luxehome.test', ADMIN_PW, 1, null);
+const managers = []; for (let i = 0; i < BRANCHES.length; i++) managers.push(await addUser(`Unit ${i + 1} Manager`, `unit${i + 1}@luxehome.test`, BRANCH_PW, 2, i + 1));
+await addUser('Unit 1 Sales Staff', 'staff1@luxehome.test', STAFF_PW, 3, 1);
+await addUser('Unit 2 Sales Staff', 'staff2@luxehome.test', STAFF_PW, 3, 2);
+const userObj = async (id) => {
+  const r = await get(`SELECT u.id, u.name, u.email, u.branch_id, r.name AS role, r.label AS role_label, r.permissions FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?`, id);
   return { ...r, permissions: JSON.parse(r.permissions) };
 };
-const admin = userObj(adminId);
-const mgr = managers.map(userObj); // index = branch_id - 1
+const admin = await userObj(adminId);
+const mgr = []; for (const id of managers) mgr.push(await userObj(id)); // index = branch_id - 1
 
 const SUPPLIERS = [
   ['Sleepwell Industries', 'Ramesh Iyer', '+91 98000 11111', 'sales@sleepwell.example'],
@@ -74,7 +85,7 @@ const SUPPLIERS = [
   ['Urban Office Systems', 'Vikram Rao', '+91 98000 44444', 'b2b@urbanoffice.example'],
   ['Heritage Decor Imports', 'Neha Kapoor', '+91 98000 55555', 'trade@heritagedecor.example'],
 ];
-SUPPLIERS.forEach(([n, c, p, e]) => run('INSERT INTO suppliers (name, contact_person, phone, email, created_at) VALUES (?,?,?,?,?)', n, c, p, e, nowISO()));
+for (const [n, c, p, e] of SUPPLIERS) await run('INSERT INTO suppliers (name, contact_person, phone, email, created_at) VALUES (?,?,?,?,?)', n, c, p, e, nowISO());
 
 // [name, category, brand, supplierIdx(1-based), code, description, variants:[name, code, size, color, material, cost, price]]
 const CATALOG = [
@@ -130,7 +141,7 @@ const CATALOG = [
 ];
 
 for (const [name, category, brand, supplierId, code, description, variants] of CATALOG) {
-  prod.createProduct(admin, {
+  await prod.createProduct(admin, {
     name, category, brand, description, supplier_id: supplierId,
     variants: variants.map(([vn, vc, size, color, material, cost, price]) => ({
       sku: `${code}-${vc}`, variant_name: vn, size, color, material, purchase_price: cost, selling_price: price,
@@ -145,13 +156,13 @@ const rnd = () => { seed |= 0; seed = (seed + 0x6D2B79F5) | 0; let t = Math.imul
 const rint = (a, b) => a + Math.floor(rnd() * (b - a + 1));
 const pick = (arr) => arr[Math.floor(rnd() * arr.length)];
 
-const variants = db.prepare(`SELECT v.id, v.sku, v.min_stock, v.selling_price, v.purchase_price, p.supplier_id, p.category FROM product_variants v JOIN products p ON p.id=v.product_id`).all();
+const variants = await all(`SELECT v.id, v.sku, v.min_stock, v.selling_price, v.purchase_price, p.supplier_id, p.category FROM product_variants v JOIN products p ON p.id=v.product_id`);
 const today = localDay();
 const atFor = (day, offset = 0) => {
   if (day === today) return new Date(Date.now() - (60 - offset) * 60_000 * 3);
   return new Date(`${day}T${String(8 + Math.min(offset, 4)).padStart(2, '0')}:${String(rint(0, 59)).padStart(2, '0')}:00Z`);
 };
-const qtyOf = (variantId, branchId) => get('SELECT qty FROM branch_inventory WHERE variant_id=? AND branch_id=?', variantId, branchId).qty;
+const qtyOf = async (variantId, branchId) => (await get('SELECT qty FROM branch_inventory WHERE variant_id=? AND branch_id=?', variantId, branchId)).qty;
 const bigTicket = (v) => v.purchase_price > 30000;
 let inv_no = 1000;
 
@@ -165,7 +176,7 @@ for (let b = 1; b <= 5; b++) {
     const base = bigTicket(v) ? rint(1, 5) : rint(3, 16);
     const qty = rnd() < 0.08 ? 0 : base;
     if (!qty) continue;
-    inv.stockIn(mgr[b - 1], { branch_id: b, variant_id: v.id, qty, purchase_price: v.purchase_price, supplier_id: v.supplier_id, reference: `OPEN-U${b}-${++n}`, note: 'Opening stock' }, atFor(startDay, 0));
+    await inv.stockIn(mgr[b - 1], { branch_id: b, variant_id: v.id, qty, purchase_price: v.purchase_price, supplier_id: v.supplier_id, reference: `OPEN-U${b}-${++n}`, note: 'Opening stock' }, atFor(startDay, 0));
   }
 }
 
@@ -173,18 +184,18 @@ const transferPlan = new Map(); // day -> [{ ... }]
 const queueTransfer = (day, t) => { if (!transferPlan.has(day)) transferPlan.set(day, []); transferPlan.get(day).push(t); };
 const advance = [];
 
-function makeTransfer(day, completeBy) {
+async function makeTransfer(day, completeBy) {
   // choose a variant that some branch has plenty of and another is short of
   for (let attempt = 0; attempt < 40; attempt++) {
     const v = pick(variants);
     const from = rint(1, 5);
     let to = rint(1, 5);
     if (to === from) continue;
-    const have = qtyOf(v.id, from);
-    if (have < 4 || qtyOf(v.id, to) > 3) continue;
+    const have = await qtyOf(v.id, from);
+    if (have < 4 || await qtyOf(v.id, to) > 3) continue;
     const qty = Math.min(rint(2, 5), have - 1);
     const at = atFor(day, 1);
-    const t = tr.createTransfer(mgr[to - 1], { from_branch_id: from, items: [{ variant_id: v.id, qty }], note: 'Low stock at our showroom, please send.' }, at);
+    const t = await tr.createTransfer(mgr[to - 1], { from_branch_id: from, items: [{ variant_id: v.id, qty }], note: 'Low stock at our showroom, please send.' }, at);
     advance.push({ id: t.id, from, to, steps: completeBy, day });
     return t;
   }
@@ -203,48 +214,48 @@ for (let i = -29; i <= 0; i++) {
       for (let l = rint(1, 3); l > 0; l--) {
         const v = pick(variants);
         if (lines.some((x) => x.variant_id === v.id)) continue;
-        const have = qtyOf(v.id, b);
+        const have = await qtyOf(v.id, b);
         if (have <= 0) continue;
         const qty = bigTicket(v) || rnd() < 0.7 ? 1 : Math.min(2, have);
         lines.push({ variant_id: v.id, qty: Math.min(qty, have) });
       }
       if (lines.length) {
-        inv.stockOut(m, { branch_id: b, reason: 'sale', invoice_no: `INV-U${b}-${++inv_no}`, customer_name: pick(CUSTOMERS), items: lines }, atFor(day, 2 + (o % 3)));
+        await inv.stockOut(m, { branch_id: b, reason: 'sale', invoice_no: `INV-U${b}-${++inv_no}`, customer_name: pick(CUSTOMERS), items: lines }, atFor(day, 2 + (o % 3)));
       }
     }
     // restock anything at/below minimum (most days)
     if (rnd() < 0.55) {
-      const low = variants.filter((v) => qtyOf(v.id, b) <= v.min_stock);
+      const low = []; for (const v of variants) if (await qtyOf(v.id, b) <= v.min_stock) low.push(v);
       for (const v of low.slice(0, rint(1, 4))) {
         const q = bigTicket(v) ? rint(2, 5) : rint(6, 14);
-        inv.stockIn(m, { branch_id: b, variant_id: v.id, qty: q, purchase_price: v.purchase_price, supplier_id: v.supplier_id, reference: `PO-${day.replace(/-/g, '')}-U${b}-${v.id}` }, atFor(day, 1));
+        await inv.stockIn(m, { branch_id: b, variant_id: v.id, qty: q, purchase_price: v.purchase_price, supplier_id: v.supplier_id, reference: `PO-${day.replace(/-/g, '')}-U${b}-${v.id}` }, atFor(day, 1));
       }
     }
     // occasional damage / returns / corrections
     if (rnd() < 0.12) {
       const v = pick(variants);
-      if (qtyOf(v.id, b) > 1) inv.adjustStock(m, { branch_id: b, variant_id: v.id, kind: 'damaged', qty: 1, reason: pick(['Scratched during unloading', 'Water damage in storage', 'Fabric torn on display']) }, atFor(day, 3));
+      if (await qtyOf(v.id, b) > 1) await inv.adjustStock(m, { branch_id: b, variant_id: v.id, kind: 'damaged', qty: 1, reason: pick(['Scratched during unloading', 'Water damage in storage', 'Fabric torn on display']) }, atFor(day, 3));
     }
     if (rnd() < 0.08) {
       const v = pick(variants);
-      inv.adjustStock(m, { branch_id: b, variant_id: v.id, kind: 'returned', qty: 1, reason: 'Customer return (change of mind)' }, atFor(day, 4));
+      await inv.adjustStock(m, { branch_id: b, variant_id: v.id, kind: 'returned', qty: 1, reason: 'Customer return (change of mind)' }, atFor(day, 4));
     }
     if (rnd() < 0.02) {
       const v = pick(variants);
-      const cur = qtyOf(v.id, b);
-      if (cur > 0) inv.adjustStock(m, { branch_id: b, variant_id: v.id, kind: 'correction', new_qty: cur - 1, reason: 'Stock count mismatch found during audit' }, atFor(day, 4));
+      const cur = await qtyOf(v.id, b);
+      if (cur > 0) await inv.adjustStock(m, { branch_id: b, variant_id: v.id, kind: 'correction', new_qty: cur - 1, reason: 'Stock count mismatch found during audit' }, atFor(day, 4));
     }
   }
   // transfers: request on some days, complete over the following days
-  if (i < -3 && rnd() < 0.3) makeTransfer(day, 3);
+  if (i < -3 && rnd() < 0.3) await makeTransfer(day, 3);
   for (const t of [...advance]) {
     if (t.steps === 0 || t.day >= day) continue;
     const at = atFor(day, 2);
     const stepNo = 4 - t.steps; // 1 approve, 2 dispatch, 3 receive
     try {
-      if (stepNo === 1) tr.approveTransfer(admin, t.id, at);
-      else if (stepNo === 2) tr.dispatchTransfer(mgr[t.from - 1], t.id, at);
-      else tr.receiveTransfer(mgr[t.to - 1], t.id, at);
+      if (stepNo === 1) await tr.approveTransfer(admin, t.id, at);
+      else if (stepNo === 2) await tr.dispatchTransfer(mgr[t.from - 1], t.id, at);
+      else await tr.receiveTransfer(mgr[t.to - 1], t.id, at);
       t.steps--;
     } catch (e) { // e.g. source ran out of stock before dispatch: leave the transfer as it is
       t.steps = 0;
@@ -253,43 +264,44 @@ for (let i = -29; i <= 0; i++) {
 }
 
 // History is generated; drop the historic alert noise and store a report snapshot per past day
-for (let i = -29; i <= -1; i++) rep.generateDailyReports(addDays(today, i));
-db.exec('DELETE FROM notifications');
+for (let i = -29; i <= -1; i++) await rep.generateDailyReports(addDays(today, i));
+await run('DELETE FROM notifications');
 
 // Live workflow examples at different stages (created "now")
 const live = [];
 for (let n = 0; n < 8 && live.length < 6; n++) {
-  const t = makeTransfer(today, 0);
+  const t = await makeTransfer(today, 0);
   if (t) live.push(t);
 }
 advance.length = 0;
 const stages = ['pending', 'approved', 'dispatched', 'reject', 'cancel', 'pending'];
-live.forEach((t, i) => {
-  const row = get('SELECT from_branch_id f, to_branch_id d FROM stock_transfers WHERE id=?', t.id);
+for (const [i, t] of live.entries()) {
+  const row = await get('SELECT from_branch_id AS f, to_branch_id AS d FROM stock_transfers WHERE id=?', t.id);
   const stage = stages[i];
-  if (['approved', 'dispatched'].includes(stage)) tr.approveTransfer(admin, t.id);
-  if (stage === 'dispatched') tr.dispatchTransfer(mgr[row.f - 1], t.id);
-  if (stage === 'reject') tr.rejectTransfer(mgr[row.f - 1], t.id, 'Needed for a confirmed customer order this week');
-  if (stage === 'cancel') tr.cancelTransfer(mgr[row.d - 1], t.id);
-});
+  if (['approved', 'dispatched'].includes(stage)) await tr.approveTransfer(admin, t.id);
+  if (stage === 'dispatched') await tr.dispatchTransfer(mgr[row.f - 1], t.id);
+  if (stage === 'reject') await tr.rejectTransfer(mgr[row.f - 1], t.id, 'Needed for a confirmed customer order this week');
+  if (stage === 'cancel') await tr.cancelTransfer(mgr[row.d - 1], t.id);
+}
 
 // alerts reflecting the current stock position
-const worst = db.prepare(`SELECT bi.branch_id, bi.qty, bi.min_stock, v.sku, p.name FROM branch_inventory bi JOIN product_variants v ON v.id=bi.variant_id
-  JOIN products p ON p.id=v.product_id WHERE bi.qty <= bi.min_stock ORDER BY bi.qty, bi.branch_id LIMIT 14`).all();
+const worst = await all(`SELECT bi.branch_id, bi.qty, bi.min_stock, v.sku, p.name FROM branch_inventory bi JOIN product_variants v ON v.id=bi.variant_id
+  JOIN products p ON p.id=v.product_id WHERE bi.qty <= bi.min_stock ORDER BY bi.qty, bi.branch_id LIMIT 14`);
 for (const w of worst) {
-  const bn = get('SELECT name FROM branches WHERE id=?', w.branch_id).name;
-  notify({ type: w.qty === 0 ? 'out_of_stock' : 'low_stock', title: `${w.qty === 0 ? 'Out of stock' : 'Low stock'} at ${bn}`,
+  const bn = (await get('SELECT name FROM branches WHERE id=?', w.branch_id)).name;
+  await notify({ type: w.qty === 0 ? 'out_of_stock' : 'low_stock', title: `${w.qty === 0 ? 'Out of stock' : 'Low stock'} at ${bn}`,
     body: `${w.name} · ${w.sku}${w.qty ? `: ${w.qty} left (minimum ${w.min_stock})` : ''}`, link: `#/inventory?q=${w.sku}`, branchId: w.branch_id });
 }
-rep.generateDailyReports(addDays(today, -1)); // refresh yesterday so it matches the final ledger
+await rep.generateDailyReports(addDays(today, -1)); // refresh yesterday so it matches the final ledger
 
 // consistency check: ledger must equal on-hand stock
-const bad = get(`SELECT COUNT(*) c FROM branch_inventory bi WHERE qty <> COALESCE((SELECT SUM(qty_change) FROM inventory_transactions t WHERE t.variant_id=bi.variant_id AND t.branch_id=bi.branch_id),0)`).c;
+const bad = (await get(`SELECT COUNT(*) AS c FROM branch_inventory bi WHERE qty <> COALESCE((SELECT SUM(qty_change) FROM inventory_transactions t WHERE t.variant_id=bi.variant_id AND t.branch_id=bi.branch_id),0)`)).c;
 if (bad) throw new Error(`Ledger mismatch on ${bad} rows`);
 
-const c = (t) => get(`SELECT COUNT(*) c FROM ${t}`).c;
-console.log(`Seeded ${c('branches')} branches, ${c('products')} products, ${c('product_variants')} variants, ${c('inventory_transactions')} transactions, ${c('sales')} sales, ${c('stock_transfers')} transfers.`);
+const c = async (t) => (await get(`SELECT COUNT(*) AS c FROM ${t}`)).c;
+console.log(`Seeded ${await c('branches')} branches, ${await c('products')} products, ${await c('product_variants')} variants, ${await c('inventory_transactions')} transactions, ${await c('sales')} sales, ${await c('stock_transfers')} transfers.`);
 console.log('\nDemo logins:');
 console.log(`  Admin     owner@luxehome.test   / ${ADMIN_PW}`);
 console.log(`  Unit 1-5  unit1..unit5@luxehome.test / ${BRANCH_PW}  (branch managers)`);
 console.log(`  Staff     staff1@luxehome.test, staff2@luxehome.test / ${STAFF_PW}`);
+await closeDb();

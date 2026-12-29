@@ -1,9 +1,6 @@
-import fs from 'node:fs';
-import path from 'node:path';
 import crypto from 'node:crypto';
-import { config } from '../config.js';
-import { get, all, run, tx } from '../db.js';
-import { HttpError, v, nowISO, logActivity, CATEGORIES } from './common.js';
+import { get, all, run, insert, tx } from '../db.js';
+import { HttpError, v, nowISO, logActivity, CATEGORIES, searchClause } from './common.js';
 
 function variantInput(b, i = 0) {
   const n = `Variant ${i + 1}`;
@@ -21,9 +18,9 @@ function variantInput(b, i = 0) {
   return out;
 }
 
-function productInput(b) {
+async function productInput(b) {
   let supplierId = v.int(b.supplier_id, 'supplier_id', { required: false });
-  if (supplierId && !get('SELECT 1 x FROM suppliers WHERE id=?', supplierId)) throw new HttpError(404, 'Supplier not found');
+  if (supplierId && !await get('SELECT 1 x FROM suppliers WHERE id=?', supplierId)) throw new HttpError(404, 'Supplier not found');
   const image = v.str(b.image_url, 'Image', { required: false, max: 500 });
   if (image && !/^(\/uploads\/[A-Za-z0-9._-]+|https:\/\/[^\s"'<>]+)$/.test(image)) throw new HttpError(400, 'Image must be an uploaded file or an https URL');
   return {
@@ -36,99 +33,99 @@ function productInput(b) {
   };
 }
 
-function insertVariant(productId, vr, at) {
-  if (get('SELECT 1 x FROM product_variants WHERE sku=?', vr.sku)) throw new HttpError(409, `SKU ${vr.sku} already exists`);
-  const id = Number(run(
+async function insertVariant(productId, vr, at) {
+  if (await get('SELECT 1 x FROM product_variants WHERE sku=?', vr.sku)) throw new HttpError(409, `SKU ${vr.sku} already exists`);
+  const id = (await insert(
     `INSERT INTO product_variants (product_id, sku, variant_name, size, color, material, purchase_price, selling_price, min_stock, created_at, updated_at)
      VALUES (?,?,?,?,?,?,?,?,?,?,?)`, productId, vr.sku, vr.variant_name, vr.size, vr.color, vr.material, vr.purchase_price, vr.selling_price,
-    vr.min_stock, nowISO(at), nowISO(at)).lastInsertRowid);
+    vr.min_stock, nowISO(at), nowISO(at)));
   // the same variant (same SKU) exists in every branch with its own stock count
-  run(`INSERT INTO branch_inventory (variant_id, branch_id, qty, min_stock, updated_at) SELECT ?, id, 0, ?, ? FROM branches`, id, vr.min_stock, nowISO(at));
+  await run(`INSERT INTO branch_inventory (variant_id, branch_id, qty, min_stock, updated_at) SELECT CAST(? AS INTEGER), id, 0, CAST(? AS INTEGER), CAST(? AS TEXT) FROM branches`, id, vr.min_stock, nowISO(at));
   return id;
 }
 
-export function createProduct(user, b, at = new Date()) {
-  const p = productInput(b);
+export async function createProduct(user, b, at = new Date()) {
+  const p = await productInput(b);
   const variants = v.arr(b.variants, 'variants', { max: 50 }).map(variantInput);
   if (new Set(variants.map((x) => x.sku)).size !== variants.length) throw new HttpError(400, 'Duplicate SKU in the variant list');
-  return tx(() => {
-    const id = Number(run(
+  return await tx(async () => {
+    const id = (await insert(
       `INSERT INTO products (name, category, brand, description, image_url, supplier_id, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)`,
-      p.name, p.category, p.brand, p.description, p.image_url, p.supplier_id, nowISO(at), nowISO(at)).lastInsertRowid);
-    for (const vr of variants) insertVariant(id, vr, at);
-    logActivity(user, 'product.created', { entity: 'product', entityId: id, details: { name: p.name, variants: variants.map((x) => x.sku) }, at });
+      p.name, p.category, p.brand, p.description, p.image_url, p.supplier_id, nowISO(at), nowISO(at)));
+    for (const vr of variants) await insertVariant(id, vr, at);
+    await logActivity(user, 'product.created', { entity: 'product', entityId: id, details: { name: p.name, variants: variants.map((x) => x.sku) }, at });
     return { id };
   });
 }
 
-export function updateProduct(user, id, b) {
-  const p = productInput(b);
-  return tx(() => {
-    if (!get('SELECT 1 x FROM products WHERE id=?', id)) throw new HttpError(404, 'Product not found');
-    run(`UPDATE products SET name=?, category=?, brand=?, description=?, image_url=?, supplier_id=?, updated_at=? WHERE id=?`,
+export async function updateProduct(user, id, b) {
+  const p = await productInput(b);
+  return await tx(async () => {
+    if (!await get('SELECT 1 x FROM products WHERE id=?', id)) throw new HttpError(404, 'Product not found');
+    await run(`UPDATE products SET name=?, category=?, brand=?, description=?, image_url=?, supplier_id=?, updated_at=? WHERE id=?`,
       p.name, p.category, p.brand, p.description, p.image_url, p.supplier_id, nowISO(), id);
-    logActivity(user, 'product.updated', { entity: 'product', entityId: id, details: { name: p.name } });
+    await logActivity(user, 'product.updated', { entity: 'product', entityId: id, details: { name: p.name } });
     return { id };
   });
 }
 
-export function addVariant(user, productId, b) {
+export async function addVariant(user, productId, b) {
   const vr = variantInput(b);
-  return tx(() => {
-    if (!get('SELECT 1 x FROM products WHERE id=?', productId)) throw new HttpError(404, 'Product not found');
-    const id = insertVariant(productId, vr, new Date());
-    logActivity(user, 'variant.created', { entity: 'variant', entityId: vr.sku });
+  return await tx(async () => {
+    if (!await get('SELECT 1 x FROM products WHERE id=?', productId)) throw new HttpError(404, 'Product not found');
+    const id = await insertVariant(productId, vr, new Date());
+    await logActivity(user, 'variant.created', { entity: 'variant', entityId: vr.sku });
     return { id };
   });
 }
 
-export function updateVariant(user, id, b) {
+export async function updateVariant(user, id, b) {
   const vr = variantInput(b);
-  return tx(() => {
-    const cur = get('SELECT sku FROM product_variants WHERE id=?', id);
+  return await tx(async () => {
+    const cur = await get('SELECT sku FROM product_variants WHERE id=?', id);
     if (!cur) throw new HttpError(404, 'Variant not found');
-    if (cur.sku.toUpperCase() !== vr.sku && get('SELECT 1 x FROM product_variants WHERE sku=? AND id<>?', vr.sku, id)) throw new HttpError(409, `SKU ${vr.sku} already exists`);
-    run(`UPDATE product_variants SET sku=?, variant_name=?, size=?, color=?, material=?, purchase_price=?, selling_price=?, min_stock=?, updated_at=? WHERE id=?`,
+    if (cur.sku.toUpperCase() !== vr.sku && await get('SELECT 1 x FROM product_variants WHERE sku=? AND id<>?', vr.sku, id)) throw new HttpError(409, `SKU ${vr.sku} already exists`);
+    await run(`UPDATE product_variants SET sku=?, variant_name=?, size=?, color=?, material=?, purchase_price=?, selling_price=?, min_stock=?, updated_at=? WHERE id=?`,
       vr.sku, vr.variant_name, vr.size, vr.color, vr.material, vr.purchase_price, vr.selling_price, vr.min_stock, nowISO(), id);
-    logActivity(user, 'variant.updated', { entity: 'variant', entityId: vr.sku });
+    await logActivity(user, 'variant.updated', { entity: 'variant', entityId: vr.sku });
     return { id };
   });
 }
 
 /** "Delete" archives the product: it disappears from lists but all stock history stays intact. */
-export function archiveProduct(user, id) {
-  return tx(() => {
-    const p = get('SELECT name, archived FROM products WHERE id=?', id);
+export async function archiveProduct(user, id) {
+  return await tx(async () => {
+    const p = await get('SELECT name, archived FROM products WHERE id=?', id);
     if (!p) throw new HttpError(404, 'Product not found');
-    run('UPDATE products SET archived=1, updated_at=? WHERE id=?', nowISO(), id);
-    logActivity(user, 'product.archived', { entity: 'product', entityId: id, details: { name: p.name } });
+    await run('UPDATE products SET archived=1, updated_at=? WHERE id=?', nowISO(), id);
+    await logActivity(user, 'product.archived', { entity: 'product', entityId: id, details: { name: p.name } });
     return { id };
   });
 }
-export function archiveVariant(user, id) {
-  return tx(() => {
-    const r = get('SELECT sku FROM product_variants WHERE id=?', id);
+export async function archiveVariant(user, id) {
+  return await tx(async () => {
+    const r = await get('SELECT sku FROM product_variants WHERE id=?', id);
     if (!r) throw new HttpError(404, 'Variant not found');
-    run('UPDATE product_variants SET archived=1, updated_at=? WHERE id=?', nowISO(), id);
-    logActivity(user, 'variant.archived', { entity: 'variant', entityId: r.sku });
+    await run('UPDATE product_variants SET archived=1, updated_at=? WHERE id=?', nowISO(), id);
+    await logActivity(user, 'variant.archived', { entity: 'variant', entityId: r.sku });
     return { id };
   });
 }
 
 /** Product catalogue. branchId limits the stock figures shown (branch users only see their own branch). */
-export function listProducts(branchId, f = {}) {
+export async function listProducts(branchId, f = {}) {
   const where = ['p.archived=0'];
   const args = [];
   if (f.category) { where.push('p.category=?'); args.push(f.category); }
   if (f.q) {
-    const like = `%${String(f.q).replace(/[\\%_]/g, '\\$&')}%`;
-    where.push(`(p.name LIKE ? ESCAPE '\\' OR p.brand LIKE ? ESCAPE '\\' OR p.category LIKE ? ESCAPE '\\'
-      OR EXISTS (SELECT 1 FROM product_variants v WHERE v.product_id=p.id AND v.archived=0 AND (v.sku LIKE ? ESCAPE '\\' OR v.color LIKE ? ESCAPE '\\')))`);
-    args.push(like, like, like, like, like);
+    const c1 = searchClause(['p.name', 'p.brand', 'p.category'], f.q);
+    const c2 = searchClause(['v.sku', 'v.color'], f.q);
+    where.push(`(${c1.sql} OR EXISTS (SELECT 1 FROM product_variants v WHERE v.product_id=p.id AND v.archived=0 AND ${c2.sql}))`);
+    args.push(...c1.args, ...c2.args);
   }
-  const products = all(
+  const products = await all(
     `SELECT p.*, s.name AS supplier_name FROM products p LEFT JOIN suppliers s ON s.id=p.supplier_id WHERE ${where.join(' AND ')} ORDER BY p.name`, ...args);
-  const vars = all(
+  const vars = await all(
     `SELECT v.*, COALESCE(SUM(bi.qty),0) AS qty FROM product_variants v
        LEFT JOIN branch_inventory bi ON bi.variant_id=v.id ${branchId ? 'AND bi.branch_id=?' : ''}
       WHERE v.archived=0 GROUP BY v.id ORDER BY v.id`, ...(branchId ? [branchId] : []));
@@ -141,10 +138,10 @@ export function listProducts(branchId, f = {}) {
   return products;
 }
 
-export function getProduct(branchId, id) {
-  const p = listProducts(branchId).find((x) => x.id === id);
+export async function getProduct(branchId, id) {
+  const p = (await listProducts(branchId)).find((x) => x.id === id);
   if (!p) throw new HttpError(404, 'Product not found');
-  const stock = all(
+  const stock = await all(
     `SELECT bi.variant_id, bi.branch_id, b.name AS branch_name, bi.qty, bi.min_stock FROM branch_inventory bi JOIN branches b ON b.id=bi.branch_id
       WHERE bi.variant_id IN (SELECT id FROM product_variants WHERE product_id=?) ${branchId ? 'AND bi.branch_id=?' : ''} ORDER BY bi.branch_id`,
     id, ...(branchId ? [branchId] : []));
@@ -153,24 +150,24 @@ export function getProduct(branchId, id) {
 }
 
 // ---- suppliers ------------------------------------------------------------------------
-export const listSuppliers = () => all('SELECT * FROM suppliers ORDER BY name');
-export function saveSupplier(user, b, id = null) {
+export const listSuppliers = async () => await all('SELECT * FROM suppliers ORDER BY name');
+export async function saveSupplier(user, b, id = null) {
   const f = {
     name: v.str(b.name, 'Supplier name', { max: 120 }), contact_person: v.str(b.contact_person, 'Contact person', { required: false, max: 120 }),
     phone: v.str(b.phone, 'Phone', { required: false, max: 40 }), email: v.str(b.email, 'Email', { required: false, max: 120 }),
     address: v.str(b.address, 'Address', { required: false, max: 300 }),
   };
-  return tx(() => {
-    const dup = get('SELECT id FROM suppliers WHERE name=? COLLATE NOCASE', f.name);
+  return await tx(async () => {
+    const dup = await get('SELECT id FROM suppliers WHERE LOWER(name)=LOWER(?)', f.name);
     if (dup && dup.id !== id) throw new HttpError(409, 'A supplier with this name already exists');
     if (id) {
-      if (!get('SELECT 1 x FROM suppliers WHERE id=?', id)) throw new HttpError(404, 'Supplier not found');
-      run('UPDATE suppliers SET name=?, contact_person=?, phone=?, email=?, address=? WHERE id=?', f.name, f.contact_person, f.phone, f.email, f.address, id);
+      if (!await get('SELECT 1 x FROM suppliers WHERE id=?', id)) throw new HttpError(404, 'Supplier not found');
+      await run('UPDATE suppliers SET name=?, contact_person=?, phone=?, email=?, address=? WHERE id=?', f.name, f.contact_person, f.phone, f.email, f.address, id);
     } else {
-      id = Number(run('INSERT INTO suppliers (name, contact_person, phone, email, address, created_at) VALUES (?,?,?,?,?,?)',
-        f.name, f.contact_person, f.phone, f.email, f.address, nowISO()).lastInsertRowid);
+      id = (await insert('INSERT INTO suppliers (name, contact_person, phone, email, address, created_at) VALUES (?,?,?,?,?,?)',
+        f.name, f.contact_person, f.phone, f.email, f.address, nowISO()));
     }
-    logActivity(user, id ? 'supplier.saved' : 'supplier.created', { entity: 'supplier', entityId: id, details: { name: f.name } });
+    await logActivity(user, id ? 'supplier.saved' : 'supplier.created', { entity: 'supplier', entityId: id, details: { name: f.name } });
     return { id };
   });
 }
@@ -181,16 +178,21 @@ const MAGIC = [
   ['image/jpeg', 'jpg', (b) => b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff],
   ['image/webp', 'webp', (b) => b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP'],
 ];
-export function saveImage(user, b64) {
+export async function saveImage(user, b64) {
   if (typeof b64 !== 'string') throw new HttpError(400, 'No image data');
   const buf = Buffer.from(b64.replace(/^data:[^,]*,/, ''), 'base64');
   if (!buf.length) throw new HttpError(400, 'Empty image');
   if (buf.length > 3 * 1024 * 1024) throw new HttpError(413, 'Image is too large (max 3 MB)');
   const type = MAGIC.find(([, , test]) => test(buf));
   if (!type) throw new HttpError(415, 'Only PNG, JPEG or WebP images are allowed');
-  fs.mkdirSync(config.uploadDir, { recursive: true });
   const name = `${crypto.randomBytes(12).toString('hex')}.${type[1]}`;
-  fs.writeFileSync(path.join(config.uploadDir, name), buf);
-  logActivity(user, 'image.uploaded', { entity: 'upload', entityId: name });
+  // Stored in the database (no local disk on serverless hosts) and served from /uploads/<name>
+  await run('INSERT INTO uploads (name, type, data, created_at) VALUES (?,?,?,?)', name, type[0], buf, nowISO());
+  await logActivity(user, 'image.uploaded', { entity: 'upload', entityId: name });
   return { url: `/uploads/${name}` };
+}
+
+export async function getUpload(name) {
+  const row = await get('SELECT type, data FROM uploads WHERE name=?', name);
+  return row ? { type: row.type, data: Buffer.from(row.data) } : null;
 }

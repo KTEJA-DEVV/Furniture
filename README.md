@@ -2,7 +2,7 @@
 
 Multi-branch furniture inventory and management system: 5 branch accounts plus one super admin, a transaction-based stock ledger, inter-branch transfers, daily reports with CSV / Excel / PDF export, notifications and an audit trail.
 
-**This build has zero npm dependencies.** It runs on Node.js 22.5+ (developed on 24) using the built-in `node:sqlite` database and `node:http`. The front end is a vanilla-JS single-page app with hand-built SVG charts. It is a deliberate substitute for the React/Tailwind/Express/PostgreSQL stack in the original brief (see *Differences from the brief*).
+It runs on Node.js 22.13+ using `node:http`. Locally it needs no npm packages (built-in `node:sqlite`); the only dependency, `pg`, is used when `DATABASE_URL` points at PostgreSQL. The front end is a vanilla-JS single-page app with hand-built SVG charts. It is a deliberate substitute for the React/Tailwind/Express/PostgreSQL stack in the original brief (see *Differences from the brief*).
 
 ## Quick start
 
@@ -52,7 +52,25 @@ Staff can record stock in/out and request transfers; managers can also adjust st
 
 ## Production deployment
 
-**This app cannot run on Vercel or any static/serverless host.** It is a long-running Node server with a SQLite database file and a nightly scheduler, so it needs a host that runs a persistent process with a **persistent disk**. On Vercel you will only see the "Cannot reach the server" page, because the Node server never starts and the disk is wiped between requests.
+The app runs in two modes, chosen automatically:
+- **PostgreSQL** when `DATABASE_URL` (or `POSTGRES_URL`) is set. Use this on Vercel or any host without a persistent disk.
+- **SQLite** otherwise (local development, tests, single-server hosts with a disk).
+
+### Option V: Vercel + PostgreSQL
+1. Create a PostgreSQL database (Vercel → Storage → Neon, or any Postgres 14+). Use the **pooled** connection string.
+2. In the Vercel project (root directory = repo root, framework preset "Other") set these environment variables, then redeploy:
+
+| Variable | Value |
+|---|---|
+| `DATABASE_URL` | the pooled Postgres URL (Neon's integration sets it for you) |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | first owner login; on first request the app creates the tables, Unit 1 to 5 and this admin |
+| `CRON_SECRET` | any long random string; Vercel Cron sends it to `/api/cron/daily` |
+| `BUSINESS_TZ` | e.g. `Asia/Kolkata` |
+
+3. Open `https://<project>.vercel.app/admin`, sign in, and create each unit's login in **User Management**. Units sign in at `/unit/1` to `/unit/5`. After that, remove `ADMIN_PASSWORD`.
+
+`vercel.json` routes `/api/*`, `/healthz` and `/uploads/*` to the serverless function (`api/index.js`) and the clean URLs to the app page. The daily report runs from Vercel Cron at 15:30 UTC (21:00 IST); change the schedule in `vercel.json` for another timezone. On Vercel, secure cookies and proxy-aware IPs are on by default, images are stored in the database, and database backups are your Postgres provider's job (enable them there).
+To load the demo data into Postgres (this **erases everything**): `DATABASE_URL=... CONFIRM_RESET=yes npm run seed` (needs `npm install` for the `pg` driver).
 
 ### Option A: Render (included blueprint)
 1. Push this repo to GitHub (done) and in Render choose **New → Blueprint**, selecting the repo. It reads `render.yaml` and builds the `Dockerfile`.
