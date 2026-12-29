@@ -8,15 +8,15 @@ const UNITS = [['U1', 'Unit 1'], ['U2', 'Unit 2'], ['U3', 'Unit 3'], ['U4', 'Uni
  * First-run setup for production: when the database has no users, create the five units and one admin
  * from ADMIN_EMAIL / ADMIN_PASSWORD. Does nothing once any user exists, so it is safe on every start.
  */
-export function ensureBootstrap({ email, password }) {
-  if (get('SELECT COUNT(*) c FROM users').c > 0) return false;
+export async function ensureBootstrap({ email, password }) {
+  if ((await get('SELECT COUNT(*) c FROM users')).c > 0) return false;
   if (!email || !password) return false;
   validatePassword(password);
-  tx(() => {
+  await tx(async () => {
     for (const [code, name] of UNITS) {
-      run('INSERT OR IGNORE INTO branches (code,name,active,created_at) VALUES (?,?,1,?)', code, name, nowISO());
+      await run('INSERT INTO branches (code,name,active,created_at) VALUES (?,?,1,?) ON CONFLICT DO NOTHING', code, name, nowISO());
     }
-    run('INSERT INTO users (name,email,password_hash,role_id,branch_id,active,created_at) VALUES (?,?,?,1,NULL,1,?)',
+    await run('INSERT INTO users (name,email,password_hash,role_id,branch_id,active,created_at) VALUES (?,?,?,1,NULL,1,?)',
       'Owner', email.toLowerCase(), hashPassword(password), nowISO());
   });
   return true;

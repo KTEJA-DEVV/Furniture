@@ -113,7 +113,7 @@ test('products: admin CRUD keeps SKUs unique and archives instead of deleting', 
   assert.equal(p.variants[0].branches.length, 5, 'every variant exists in every branch');
   await admin.req('DELETE', `/api/products/${r.json.id}`);
   assert.equal((await admin.get('/api/products')).json.some((x) => x.id === r.json.id), false);
-  assert.equal(db.get('SELECT COUNT(*) c FROM product_variants WHERE product_id=?', r.json.id).c, 2, 'rows are kept');
+  assert.equal((await db.get('SELECT COUNT(*) AS c FROM product_variants WHERE product_id=?', r.json.id)).c, 2, 'rows are kept');
 });
 
 test('exports: csv, xlsx and pdf are valid files; csv neutralises formulas', async () => {
@@ -196,20 +196,20 @@ test('unit can send stock to another unit: starts approved, completes through di
   const m4 = await app.client().login('m4@t.test');
   const s1 = await app.client().login('s1@t.test');
   assert.equal((await m1.post('/api/stock/in', { variant_id: K, qty: 6, purchase_price: 100, supplier_id: supplierId, reference: 'SEND-IN' })).status, 200);
-  const qty = (b) => db.get('SELECT qty FROM branch_inventory WHERE variant_id=? AND branch_id=?', K, b).qty;
-  const a1 = qty(1); const a4 = qty(4);
+  const qty = async (b) => (await db.get('SELECT qty FROM branch_inventory WHERE variant_id=? AND branch_id=?', K, b)).qty;
+  const a1 = await qty(1); const a4 = await qty(4);
   assert.equal((await s1.post('/api/transfers', { mode: 'send', to_branch_id: 4, items: [{ variant_id: K, qty: 1 }] })).status, 403, 'staff cannot send');
   assert.equal((await m1.post('/api/transfers', { mode: 'send', from_branch_id: 2, to_branch_id: 4, items: [{ variant_id: K, qty: 1 }] })).status, 403, 'cannot send from another unit');
   assert.equal((await m1.post('/api/transfers', { mode: 'send', to_branch_id: 1, items: [{ variant_id: K, qty: 1 }] })).status, 400);
   const t = await m1.post('/api/transfers', { mode: 'send', to_branch_id: 4, items: [{ variant_id: K, qty: 2 }] });
   assert.equal(t.status, 200);
   assert.equal((await m1.get(`/api/transfers/${t.json.id}`)).json.status, 'approved');
-  assert.equal(qty(1), a1, 'no movement until dispatch');
+  assert.equal(await qty(1), a1, 'no movement until dispatch');
   assert.equal((await m4.post(`/api/transfers/${t.json.id}/dispatch`)).status, 403);
   assert.equal((await m1.post(`/api/transfers/${t.json.id}/dispatch`)).status, 200);
-  assert.equal(qty(1), a1 - 2);
+  assert.equal(await qty(1), a1 - 2);
   assert.equal((await m4.post(`/api/transfers/${t.json.id}/receive`)).status, 200);
-  assert.equal(qty(4), a4 + 2);
+  assert.equal(await qty(4), a4 + 2);
 });
 
 test('clean URLs serve the app shell; unknown paths and traversal do not', async () => {
@@ -226,5 +226,5 @@ test('health check and first-run bootstrap', async () => {
   const h = await app.client().get('/healthz');
   assert.equal(h.status, 200); assert.equal(h.json.ok, true);
   const { ensureBootstrap } = await import('../server/bootstrap.js');
-  assert.equal(ensureBootstrap({ email: 'x@y.com', password: 'Strong123' }), false, 'does nothing when users already exist');
+  assert.equal(await ensureBootstrap({ email: 'x@y.com', password: 'Strong123' }), false, 'does nothing when users already exist');
 });

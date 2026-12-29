@@ -28,15 +28,15 @@ const blank = () => ({
  *   closing = opening + received + returned + transfer_in + corrections - sold - other_out - transfer_out - damaged
  * opening/closing are derived from current stock and the append-only transaction ledger, so they always reconcile.
  */
-export function buildReport({ from, to, branchId = null }) {
-  const branches = allBranches().filter((b) => !branchId || b.id === branchId);
+export async function buildReport({ from, to, branchId = null }) {
+  const branches = (await allBranches()).filter((b) => !branchId || b.id === branchId);
   const per = new Map(branches.map((b) => [b.id, { branch_id: b.id, branch_name: b.name, ...blank(), low_stock: 0, out_of_stock: 0, in_transit_in: 0 }]));
   const filt = branchId ? 'AND branch_id = ?' : '';
   const fa = branchId ? [branchId] : [];
 
-  const cur = all(`SELECT branch_id, SUM(qty) q FROM branch_inventory WHERE 1=1 ${filt} GROUP BY branch_id`, ...fa);
-  const fromOn = all(`SELECT branch_id, SUM(qty_change) c FROM inventory_transactions WHERE day >= ? ${filt} GROUP BY branch_id`, from, ...fa);
-  const afterTo = all(`SELECT branch_id, SUM(qty_change) c FROM inventory_transactions WHERE day > ? ${filt} GROUP BY branch_id`, to, ...fa);
+  const cur = await all(`SELECT branch_id, SUM(qty) q FROM branch_inventory WHERE 1=1 ${filt} GROUP BY branch_id`, ...fa);
+  const fromOn = await all(`SELECT branch_id, SUM(qty_change) c FROM inventory_transactions WHERE day >= ? ${filt} GROUP BY branch_id`, from, ...fa);
+  const afterTo = await all(`SELECT branch_id, SUM(qty_change) c FROM inventory_transactions WHERE day > ? ${filt} GROUP BY branch_id`, to, ...fa);
   const curMap = new Map(cur.map((r) => [r.branch_id, r.q]));
   const fromMap = new Map(fromOn.map((r) => [r.branch_id, r.c]));
   const afterMap = new Map(afterTo.map((r) => [r.branch_id, r.c]));
@@ -46,7 +46,7 @@ export function buildReport({ from, to, branchId = null }) {
     r.closing = q - (afterMap.get(id) ?? 0);
   }
 
-  const agg = all(
+  const agg = await all(
     `SELECT branch_id, type, SUM(qty_change) net, SUM(ABS(qty_change)) abs_qty, SUM(ABS(qty_change) * COALESCE(unit_price,0)) val
        FROM inventory_transactions WHERE day BETWEEN ? AND ? ${filt} GROUP BY branch_id, type`, from, to, ...fa);
   for (const a of agg) {
@@ -65,7 +65,7 @@ export function buildReport({ from, to, branchId = null }) {
     }
   }
 
-  const stockRows = all(
+  const stockRows = await all(
     `SELECT bi.branch_id, b.name AS branch_name, p.name AS product_name, p.category, v.sku, v.variant_name, bi.qty, bi.min_stock
        FROM branch_inventory bi JOIN product_variants v ON v.id=bi.variant_id JOIN products p ON p.id=v.product_id JOIN branches b ON b.id=bi.branch_id
       WHERE p.archived=0 AND v.archived=0 AND bi.qty <= bi.min_stock ${branchId ? 'AND bi.branch_id=?' : ''} ORDER BY bi.qty, p.name`, ...fa);
@@ -83,11 +83,11 @@ export function buildReport({ from, to, branchId = null }) {
   totals.sales_value = round(totals.sales_value);
   totals.purchase_value = round(totals.purchase_value);
 
-  const inTransit = get(
+  const inTransit = (await get(
     `SELECT COALESCE(SUM(i.qty),0) q FROM stock_transfers t JOIN stock_transfer_items i ON i.transfer_id=t.id
-      WHERE t.status='dispatched' ${branchId ? 'AND (t.from_branch_id=? OR t.to_branch_id=?)' : ''}`, ...(branchId ? [branchId, branchId] : [])).q;
+      WHERE t.status='dispatched' ${branchId ? 'AND (t.from_branch_id=? OR t.to_branch_id=?)' : ''}`, ...(branchId ? [branchId, branchId] : []))).q;
 
-  const daily = all(
+  const daily = (await all(
     `SELECT day,
         SUM(CASE WHEN type='STOCK_IN' THEN qty_change ELSE 0 END) received,
         SUM(CASE WHEN type='SALE' THEN -qty_change ELSE 0 END) sold,
@@ -96,7 +96,7 @@ export function buildReport({ from, to, branchId = null }) {
         SUM(CASE WHEN type IN ('DAMAGED','MISSING') THEN -qty_change ELSE 0 END) damaged,
         SUM(CASE WHEN type='RETURN' THEN qty_change ELSE 0 END) returned,
         SUM(CASE WHEN type='SALE' THEN -qty_change * COALESCE(unit_price,0) ELSE 0 END) sales_value
-       FROM inventory_transactions WHERE day BETWEEN ? AND ? ${filt} GROUP BY day ORDER BY day`, from, to, ...fa)
+       FROM inventory_transactions WHERE day BETWEEN ? AND ? ${filt} GROUP BY day ORDER BY day`, from, to, ...fa))
     .map((d) => ({ ...d, sales_value: round(d.sales_value) }));
 
   return { from, to, branch_id: branchId, scope: branchId ? rows[0]?.branch_name ?? 'Branch' : 'All branches', generated_at: nowISO(),
@@ -106,35 +106,35 @@ export function buildReport({ from, to, branchId = null }) {
 const round = (n) => Math.round(n * 100) / 100;
 
 // ---- Automatic end-of-day snapshots ------------------------------------------------
-export function generateDailyReports(day, user = null) {
-  return tx(() => {
-    const existed = snapshotExists(day);
-    const ids = [0, ...allBranches().map((b) => b.id)];
+export async function generateDailyReports(day, user = null) {
+  return await tx(async () => {
+    const existed = await snapshotExists(day);
+    const ids = [0, ...(await allBranches()).map((b) => b.id)];
     let created = 0;
     for (const id of ids) {
-      const data = buildReport({ from: day, to: day, branchId: id || null });
-      const res = run(
+      const data = await buildReport({ from: day, to: day, branchId: id || null });
+      const res = await run(
         `INSERT INTO daily_reports (report_day, branch_id, data, generated_at) VALUES (?,?,?,?)
          ON CONFLICT(report_day, branch_id) DO UPDATE SET data=excluded.data, generated_at=excluded.generated_at`, day, id, JSON.stringify(data), nowISO());
       created += res.changes;
     }
-    logActivity(user, 'report.generated', { entity: 'daily_report', entityId: day, details: { manual: !!user } });
+    await logActivity(user, 'report.generated', { entity: 'daily_report', entityId: day, details: { manual: !!user } });
     if (existed) return { day, created, regenerated: true };
-    notify({ type: 'daily_report', title: `Daily report ready for ${day}`, body: 'Business-wide and branch reports were generated.', link: `#/reports?from=${day}&to=${day}`,
+    await notify({ type: 'daily_report', title: `Daily report ready for ${day}`, body: 'Business-wide and branch reports were generated.', link: `#/reports?from=${day}&to=${day}`,
       branchId: null, branch: false, dedupeKey: `daily_report:${day}` });
-    for (const b of allBranches()) {
-      notify({ type: 'daily_report', title: `Daily report ready for ${day}`, link: `#/reports?from=${day}&to=${day}`, branchId: b.id, admin: false,
+    for (const b of await allBranches()) {
+      await notify({ type: 'daily_report', title: `Daily report ready for ${day}`, link: `#/reports?from=${day}&to=${day}`, branchId: b.id, admin: false,
         dedupeKey: `daily_report:${day}` });
     }
     return { day, created };
   });
 }
 
-export const listSnapshots = (branchId, limit = 60) =>
-  all(`SELECT report_day, branch_id, generated_at FROM daily_reports WHERE branch_id=? ORDER BY report_day DESC LIMIT ?`, branchId || 0, limit);
+export const listSnapshots = async (branchId, limit = 60) =>
+  await all(`SELECT report_day, branch_id, generated_at FROM daily_reports WHERE branch_id=? ORDER BY report_day DESC LIMIT ?`, branchId || 0, limit);
 
-export function hasTransactions(day) {
-  return !!get('SELECT 1 x FROM inventory_transactions WHERE day=? LIMIT 1', day);
+export async function hasTransactions(day) {
+  return !!await get('SELECT 1 x FROM inventory_transactions WHERE day=? LIMIT 1', day);
 }
-export const snapshotExists = (day) => !!get('SELECT 1 x FROM daily_reports WHERE report_day=? AND branch_id=0', day);
+export const snapshotExists = async (day) => !!await get('SELECT 1 x FROM daily_reports WHERE report_day=? AND branch_id=0', day);
 export { isDay };

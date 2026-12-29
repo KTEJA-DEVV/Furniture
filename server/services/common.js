@@ -27,8 +27,8 @@ export const can = (user, perm) => user.permissions.includes('*') || user.permis
 export const isAdmin = (user) => user.role === 'admin';
 
 /** Append an entry to the immutable audit trail. */
-export function logActivity(user, action, { entity = null, entityId = null, branchId = null, prevQty = null, newQty = null, details = null, at = new Date() } = {}) {
-  run(
+export async function logActivity(user, action, { entity = null, entityId = null, branchId = null, prevQty = null, newQty = null, details = null, at = new Date() } = {}) {
+  await run(
     `INSERT INTO activity_logs (user_id, user_name, role, branch_id, action, entity, entity_id, prev_qty, new_qty, details, created_at)
      VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     user?.id ?? null, user?.name ?? 'System', user?.role ?? 'system', branchId ?? user?.branch_id ?? null, action, entity,
@@ -40,34 +40,34 @@ export function logActivity(user, action, { entity = null, entityId = null, bran
  * Create notifications. `admin` notifies the owner (all branches), `branch` notifies users of branchId.
  * dedupeKey prevents the same alert being created twice.
  */
-export function notify({ type, title, body = null, link = null, branchId = null, admin = true, branch = true, dedupeKey = null, at = new Date() }) {
+export async function notify({ type, title, body = null, link = null, branchId = null, admin = true, branch = true, dedupeKey = null, at = new Date() }) {
   const ins = (audience, bid) => run(
-    `INSERT OR IGNORE INTO notifications (audience, branch_id, type, title, body, link, dedupe_key, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+    `INSERT INTO notifications (audience, branch_id, type, title, body, link, dedupe_key, created_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`,
     audience, bid, type, title, body, link, dedupeKey, nowISO(at),
   );
-  if (admin) ins('admin', branchId);
-  if (branch && branchId) ins('branch', branchId);
+  if (admin) await ins('admin', branchId);
+  if (branch && branchId) await ins('branch', branchId);
 }
 
-export const getSetting = (key, fallback = null) => get('SELECT value FROM settings WHERE key=?', key)?.value ?? fallback;
-export const setSetting = (key, value) =>
-  run('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, String(value));
+export const getSetting = async (key, fallback = null) => (await get('SELECT value FROM settings WHERE key=?', key))?.value ?? fallback;
+export const setSetting = async (key, value) =>
+  await run('INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', key, String(value));
 
-export const branchName = (id) => get('SELECT name FROM branches WHERE id=?', id)?.name ?? `Branch ${id}`;
-export const allBranches = () => all('SELECT * FROM branches WHERE active=1 ORDER BY id');
+export const branchName = async (id) => (await get('SELECT name FROM branches WHERE id=?', id))?.name ?? `Branch ${id}`;
+export const allBranches = async () => await all('SELECT * FROM branches WHERE active=1 ORDER BY id');
 
 /**
  * Decide which branch an operation applies to. Branch users are locked to their own branch;
  * the admin must name an existing branch.
  */
-export function resolveBranch(user, requested) {
+export async function resolveBranch(user, requested) {
   const req = requested == null || requested === '' ? null : Number(requested);
   if (!isAdmin(user)) {
     if (req != null && req !== user.branch_id) throw new HttpError(403, 'You can only access your own branch');
     return user.branch_id;
   }
   if (!Number.isInteger(req)) throw new HttpError(400, 'branch_id is required');
-  const b = get('SELECT id, active FROM branches WHERE id=?', req);
+  const b = await get('SELECT id, active FROM branches WHERE id=?', req);
   if (!b) throw new HttpError(404, 'Branch not found');
   if (!b.active) throw new HttpError(409, 'Branch is inactive');
   return req;
@@ -139,6 +139,12 @@ export const v = {
     return x;
   },
 };
+
+/** Case-insensitive "contains" search over several columns; portable across SQLite and PostgreSQL. */
+export function searchClause(cols, term) {
+  const like = `%${String(term).toLowerCase().replace(/[\\%_]/g, '\\$&')}%`;
+  return { sql: `(${cols.map((c) => `LOWER(${c}) LIKE ? ESCAPE '\\'`).join(' OR ')})`, args: cols.map(() => like) };
+}
 
 export const CATEGORIES = [
   'Mattresses', 'Sofas', 'Sofa Sets', 'Beds', 'Wardrobes', 'Dining Tables', 'Office Furniture', 'Recliners', 'Chairs', 'Accessories & Decor',

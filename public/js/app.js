@@ -98,7 +98,7 @@ async function showLogin(message) {
 function showServerDown() {
   mount(root, html`<div class="login-form" style="min-height:100vh"><div class="box"><h2 style="font-size:26px">Cannot reach the server</h2>
     <div class="alert" style="margin-top:14px">This page is open, but the LuxeHome application server is not answering.</div>
-    <p class="muted">The app needs its Node server, so it will not work from a file preview or a static host. Start it and open it from there:</p>
+    <p class="muted">If this is a hosted deployment, check that its API function and database are configured (see the README). Locally, start the server and open it from there:</p>
     <pre style="background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto">npm run seed   # first time only\nnpm start</pre>
     <p class="muted">Then go to <b>http://localhost:3000</b> (owner: <b>/admin</b>, units: <b>/unit/1</b> to <b>/unit/5</b>).</p>
     <button class="btn" onclick="location.reload()">Try again</button></div></div>`);

@@ -1,179 +1,141 @@
-import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { config } from './config.js';
+import { sqliteSchema, pgSchema } from './schema.js';
 
-if (config.dbPath !== ':memory:') fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
+/*
+ * One small async database API over two engines:
+ *   - PostgreSQL (when DATABASE_URL is set): used on Vercel and any managed-Postgres host
+ *   - SQLite via node:sqlite (default): local development, tests and single-server hosts
+ * SQL in this codebase uses `?` placeholders and the portable subset of both dialects (see test/sql-portability.test.js).
+ *
+ *   get(sql, ...p)    first row or undefined          all(sql, ...p)   array of rows
+ *   run(sql, ...p)    { changes }                     insert(sql, ...p) new integer id
+ *   tx(async () => …) one transaction; nested calls become savepoints
+ */
 
-export const db = new DatabaseSync(config.dbPath);
-db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+export const isPg = !!config.databaseUrl;
+export const dialect = isPg ? 'pg' : 'sqlite';
+const als = new AsyncLocalStorage(); // carries the current transaction so concurrent requests never share one
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS roles (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT NOT NULL, permissions TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS branches (
-  id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL UNIQUE, address TEXT, phone TEXT,
-  active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS users (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE COLLATE NOCASE,
-  password_hash TEXT NOT NULL, role_id INTEGER NOT NULL REFERENCES roles(id),
-  branch_id INTEGER REFERENCES branches(id), active INTEGER NOT NULL DEFAULT 1,
-  created_at TEXT NOT NULL, last_login_at TEXT,
-  CHECK ((branch_id IS NULL) = (role_id = 1))
-);
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
-  created_at TEXT NOT NULL, expires_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS suppliers (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, contact_person TEXT, phone TEXT, email TEXT, address TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS products (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, brand TEXT, description TEXT,
-  image_url TEXT, supplier_id INTEGER REFERENCES suppliers(id), archived INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS product_variants (
-  id INTEGER PRIMARY KEY, product_id INTEGER NOT NULL REFERENCES products(id),
-  sku TEXT NOT NULL UNIQUE COLLATE NOCASE, variant_name TEXT NOT NULL, size TEXT, color TEXT, material TEXT,
-  purchase_price REAL NOT NULL CHECK (purchase_price >= 0), selling_price REAL NOT NULL CHECK (selling_price >= 0),
-  min_stock INTEGER NOT NULL DEFAULT 5 CHECK (min_stock >= 0), archived INTEGER NOT NULL DEFAULT 0,
-  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_variants_product ON product_variants(product_id);
-CREATE TABLE IF NOT EXISTS branch_inventory (
-  variant_id INTEGER NOT NULL REFERENCES product_variants(id), branch_id INTEGER NOT NULL REFERENCES branches(id),
-  qty INTEGER NOT NULL DEFAULT 0 CHECK (qty >= 0), min_stock INTEGER NOT NULL DEFAULT 5 CHECK (min_stock >= 0),
-  updated_at TEXT NOT NULL, PRIMARY KEY (variant_id, branch_id)
-);
-CREATE INDEX IF NOT EXISTS ix_inv_branch ON branch_inventory(branch_id);
-CREATE TABLE IF NOT EXISTS sales (
-  id INTEGER PRIMARY KEY, branch_id INTEGER NOT NULL REFERENCES branches(id), invoice_no TEXT NOT NULL,
-  customer_name TEXT, total REAL NOT NULL, user_id INTEGER REFERENCES users(id), day TEXT NOT NULL,
-  created_at TEXT NOT NULL, UNIQUE (branch_id, invoice_no)
-);
-CREATE TABLE IF NOT EXISTS sale_items (
-  id INTEGER PRIMARY KEY, sale_id INTEGER NOT NULL REFERENCES sales(id), variant_id INTEGER NOT NULL REFERENCES product_variants(id),
-  qty INTEGER NOT NULL CHECK (qty > 0), unit_price REAL NOT NULL
-);
-CREATE TABLE IF NOT EXISTS stock_transfers (
-  id INTEGER PRIMARY KEY, ref TEXT NOT NULL UNIQUE,
-  from_branch_id INTEGER NOT NULL REFERENCES branches(id), to_branch_id INTEGER NOT NULL REFERENCES branches(id),
-  status TEXT NOT NULL CHECK (status IN ('pending','approved','dispatched','received','rejected','cancelled')),
-  note TEXT, reject_reason TEXT,
-  requested_by INTEGER REFERENCES users(id), approved_by INTEGER REFERENCES users(id),
-  dispatched_by INTEGER REFERENCES users(id), received_by INTEGER REFERENCES users(id),
-  created_at TEXT NOT NULL, approved_at TEXT, dispatched_at TEXT, received_at TEXT, updated_at TEXT NOT NULL,
-  CHECK (from_branch_id <> to_branch_id)
-);
-CREATE TABLE IF NOT EXISTS stock_transfer_items (
-  id INTEGER PRIMARY KEY, transfer_id INTEGER NOT NULL REFERENCES stock_transfers(id),
-  variant_id INTEGER NOT NULL REFERENCES product_variants(id), qty INTEGER NOT NULL CHECK (qty > 0),
-  UNIQUE (transfer_id, variant_id)
-);
-CREATE TABLE IF NOT EXISTS transfer_events (
-  id INTEGER PRIMARY KEY, transfer_id INTEGER NOT NULL REFERENCES stock_transfers(id), status TEXT NOT NULL,
-  user_id INTEGER REFERENCES users(id), user_name TEXT, note TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS inventory_transactions (
-  id INTEGER PRIMARY KEY,
-  variant_id INTEGER NOT NULL REFERENCES product_variants(id), branch_id INTEGER NOT NULL REFERENCES branches(id),
-  type TEXT NOT NULL CHECK (type IN ('STOCK_IN','SALE','REMOVAL','DAMAGED','MISSING','RETURN','CORRECTION','TRANSFER_OUT','TRANSFER_IN')),
-  qty_change INTEGER NOT NULL CHECK (qty_change <> 0), prev_qty INTEGER NOT NULL, new_qty INTEGER NOT NULL CHECK (new_qty >= 0),
-  unit_price REAL, reference TEXT, supplier_id INTEGER REFERENCES suppliers(id), reason TEXT, note TEXT,
-  transfer_id INTEGER REFERENCES stock_transfers(id), sale_id INTEGER REFERENCES sales(id),
-  user_id INTEGER REFERENCES users(id), day TEXT NOT NULL, created_at TEXT NOT NULL,
-  CHECK (new_qty = prev_qty + qty_change)
-);
-CREATE INDEX IF NOT EXISTS ix_tx_branch_day ON inventory_transactions(branch_id, day);
-CREATE INDEX IF NOT EXISTS ix_tx_variant ON inventory_transactions(variant_id, branch_id);
-CREATE INDEX IF NOT EXISTS ix_tx_day ON inventory_transactions(day);
-CREATE TRIGGER IF NOT EXISTS tx_no_update BEFORE UPDATE ON inventory_transactions
-  BEGIN SELECT RAISE(ABORT, 'inventory_transactions are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS tx_no_delete BEFORE DELETE ON inventory_transactions
-  BEGIN SELECT RAISE(ABORT, 'inventory_transactions are append-only'); END;
-CREATE TABLE IF NOT EXISTS activity_logs (
-  id INTEGER PRIMARY KEY, user_id INTEGER, user_name TEXT, role TEXT, branch_id INTEGER,
-  action TEXT NOT NULL, entity TEXT, entity_id TEXT, prev_qty INTEGER, new_qty INTEGER, details TEXT,
-  created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_log_created ON activity_logs(created_at);
-CREATE TRIGGER IF NOT EXISTS log_no_update BEFORE UPDATE ON activity_logs
-  BEGIN SELECT RAISE(ABORT, 'activity_logs are append-only'); END;
-CREATE TRIGGER IF NOT EXISTS log_no_delete BEFORE DELETE ON activity_logs
-  BEGIN SELECT RAISE(ABORT, 'activity_logs are append-only'); END;
-CREATE TABLE IF NOT EXISTS notifications (
-  id INTEGER PRIMARY KEY, audience TEXT NOT NULL CHECK (audience IN ('admin','branch')),
-  branch_id INTEGER REFERENCES branches(id), type TEXT NOT NULL, title TEXT NOT NULL, body TEXT, link TEXT,
-  dedupe_key TEXT, is_read INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS ix_notif ON notifications(audience, branch_id, is_read);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_notif_dedupe ON notifications(dedupe_key, audience, branch_id) WHERE dedupe_key IS NOT NULL;
-CREATE TABLE IF NOT EXISTS daily_reports (
-  id INTEGER PRIMARY KEY, report_day TEXT NOT NULL, branch_id INTEGER NOT NULL, data TEXT NOT NULL,
-  generated_at TEXT NOT NULL, UNIQUE (report_day, branch_id)
-);
-CREATE TABLE IF NOT EXISTS idempotency_keys (
-  key TEXT NOT NULL, user_id INTEGER NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (key, user_id)
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-`;
-db.exec(SCHEMA);
+let pool = null;
+let sqlite = null;
+export let rawSqlite = null; // exposed only for VACUUM INTO backups
 
-// ---- helpers -------------------------------------------------------------
+if (isPg) {
+  const pg = (await import('pg')).default;
+  pg.types.setTypeParser(20, (v) => Number(v)); // bigint (COUNT/SUM) -> number
+  pg.types.setTypeParser(1700, (v) => parseFloat(v)); // numeric -> number
+  const opts = { connectionString: config.databaseUrl, max: config.pgPoolMax, idleTimeoutMillis: 10_000 };
+  if (process.env.PGSSL === 'disable') opts.ssl = false; // otherwise sslmode in the URL decides
+  pool = new pg.Pool(opts);
+} else {
+  const { DatabaseSync } = await import('node:sqlite');
+  if (config.dbPath !== ':memory:') fs.mkdirSync(path.dirname(config.dbPath), { recursive: true });
+  sqlite = new DatabaseSync(config.dbPath);
+  rawSqlite = sqlite;
+  sqlite.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;');
+}
+
 const cache = new Map();
 const stmt = (sql) => {
   let s = cache.get(sql);
-  if (!s) { s = db.prepare(sql); cache.set(sql, s); }
+  if (!s) { s = sqlite.prepare(sql); cache.set(sql, s); }
   return s;
 };
-export const get = (sql, ...p) => stmt(sql).get(...p);
-export const all = (sql, ...p) => stmt(sql).all(...p);
-export const run = (sql, ...p) => stmt(sql).run(...p);
+const toPg = (sql) => { let i = 0; return sql.replace(/\?/g, () => `$${++i}`); };
+const pgExec = (sql, params) => (als.getStore()?.client ?? pool).query(toPg(sql), params);
 
-let depth = 0;
-/** Runs fn inside a transaction (BEGIN IMMEDIATE takes the write lock up-front); nested calls use savepoints. */
-export function tx(fn) {
-  if (depth > 0) {
-    const sp = `sp${depth}`;
-    db.exec(`SAVEPOINT ${sp}`);
-    depth++;
+export async function get(sql, ...p) {
+  if (isPg) return (await pgExec(sql, p)).rows[0];
+  return stmt(sql).get(...p);
+}
+export async function all(sql, ...p) {
+  if (isPg) return (await pgExec(sql, p)).rows;
+  return stmt(sql).all(...p);
+}
+export async function run(sql, ...p) {
+  if (isPg) return { changes: (await pgExec(sql, p)).rowCount };
+  return { changes: stmt(sql).run(...p).changes };
+}
+/** INSERT that returns the generated integer id (tables whose key column is `id`). */
+export async function insert(sql, ...p) {
+  if (isPg) return Number((await pgExec(`${sql} RETURNING id`, p)).rows[0].id);
+  return Number(stmt(sql).run(...p).lastInsertRowid);
+}
+
+/**
+ * Locks one stock row until the transaction ends, so check-then-write logic (duplicate invoice references,
+ * manual corrections) cannot race. SQLite already serialises writers with BEGIN IMMEDIATE, so it is a no-op there.
+ */
+export async function lockStockRow(variantId, branchId) {
+  if (!isPg) return;
+  await run('SELECT 1 FROM branch_inventory WHERE variant_id=? AND branch_id=? FOR UPDATE', variantId, branchId);
+}
+
+/** Runs fn inside a transaction. SQLite takes the write lock up-front (BEGIN IMMEDIATE); Postgres uses row locks. */
+export async function tx(fn) {
+  const ctx = als.getStore();
+  if (ctx) { // nested: savepoint
+    const sp = `sp${++ctx.n}`;
+    await execRaw(ctx, `SAVEPOINT ${sp}`);
     try {
-      const r = fn();
-      depth--;
-      db.exec(`RELEASE ${sp}`);
+      const r = await fn();
+      await execRaw(ctx, `RELEASE SAVEPOINT ${sp}`);
       return r;
     } catch (e) {
-      depth--;
-      db.exec(`ROLLBACK TO ${sp}`);
-      db.exec(`RELEASE ${sp}`);
+      await execRaw(ctx, `ROLLBACK TO SAVEPOINT ${sp}`);
+      await execRaw(ctx, `RELEASE SAVEPOINT ${sp}`);
       throw e;
     }
   }
-  db.exec('BEGIN IMMEDIATE');
-  depth = 1;
+  const client = isPg ? await pool.connect() : null;
+  const c = { client, n: 0 };
   try {
-    const r = fn();
-    db.exec('COMMIT');
+    await execRaw(c, isPg ? 'BEGIN' : 'BEGIN IMMEDIATE');
+    let r;
+    try { r = await als.run(c, fn); } catch (e) { try { await execRaw(c, 'ROLLBACK'); } catch { /* connection already gone */ } throw e; }
+    await execRaw(c, 'COMMIT');
     return r;
-  } catch (e) {
-    try { db.exec('ROLLBACK'); } catch { /* already rolled back */ }
-    throw e;
   } finally {
-    depth = 0;
+    client?.release();
   }
 }
+const execRaw = async (c, sql) => { if (isPg) await c.client.query(sql); else sqlite.exec(sql); };
 
-// Roles are fixed reference data (id 1 must be the admin; enforced by the users CHECK constraint).
+// ---- schema + reference data (runs once per process, safe to run concurrently on cold starts) ------------------
 const ROLE_SEED = [
   [1, 'admin', 'Super Admin / Owner', ['*']],
   [2, 'branch_manager', 'Branch Manager', ['stock.in', 'stock.out', 'stock.adjust', 'transfer.request', 'transfer.manage', 'reports.view', 'inventory.threshold']],
   [3, 'branch_staff', 'Branch Staff', ['stock.in', 'stock.out', 'transfer.request', 'reports.view']],
 ];
-for (const [id, name, label, perms] of ROLE_SEED) {
-  db.prepare('INSERT INTO roles (id,name,label,permissions) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label, permissions=excluded.permissions')
-    .run(id, name, label, JSON.stringify(perms));
+const ROLE_SQL = `INSERT INTO roles (id,name,label,permissions) VALUES (?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label, permissions=excluded.permissions`;
+
+if (isPg) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock(727201)'); // serialise concurrent cold starts
+    // Re-apply the (idempotent) schema only when it changed, so routine cold starts take no table locks.
+    const version = (await import('node:crypto')).createHash('sha256').update(pgSchema).digest('hex').slice(0, 16);
+    const exists = (await client.query(`SELECT to_regclass('public.settings') AS t`)).rows[0].t;
+    const current = exists ? (await client.query(`SELECT value FROM settings WHERE key='schema_version'`)).rows[0]?.value : null;
+    if (current !== version) {
+      await client.query(pgSchema);
+      await client.query(`INSERT INTO settings (key, value) VALUES ('schema_version', $1) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, [version]);
+    }
+    for (const [id, name, label, perms] of ROLE_SEED) await client.query(toPg(ROLE_SQL), [id, name, label, JSON.stringify(perms)]);
+    await client.query('COMMIT');
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+} else {
+  sqlite.exec(sqliteSchema);
+  for (const [id, name, label, perms] of ROLE_SEED) sqlite.prepare(ROLE_SQL).run(id, name, label, JSON.stringify(perms));
 }
+
+export async function closeDb() { if (pool) await pool.end(); }

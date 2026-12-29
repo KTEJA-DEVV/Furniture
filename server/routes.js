@@ -45,22 +45,22 @@ export function guard(user, opts) {
 }
 
 // ---- auth ------------------------------------------------------------------------------------------
-route('POST', '/api/auth/login', { public: true }, ({ body, ip }) => {
-  const r = auth.login(v.str(body.email, 'email', { max: 254 }), v.str(body.password, 'password', { max: 200 }), ip, body.portal, body.unit_id);
+route('POST', '/api/auth/login', { public: true }, async ({ body, ip }) => {
+  const r = await auth.login(v.str(body.email, 'email', { max: 254 }), v.str(body.password, 'password', { max: 200 }), ip, body.portal, body.unit_id);
   return { user: r.user, __cookie: { token: r.token, expires: r.expires } };
 });
-route('POST', '/api/auth/logout', { public: true }, ({ user, token }) => { auth.logout(token, user); return { ok: true, __cookie: { token: '', expires: new Date(0) } }; });
-route('GET', '/api/auth/me', ({ user }) => ({ user, settings: adm.getSettings(), categories: CATEGORIES }));
-route('POST', '/api/auth/password', ({ user, body }) => {
-  const row = get('SELECT password_hash FROM users WHERE id=?', user.id);
+route('POST', '/api/auth/logout', { public: true }, async ({ user, token }) => { await auth.logout(token, user); return { ok: true, __cookie: { token: '', expires: new Date(0) } }; });
+route('GET', '/api/auth/me', async ({ user }) => ({ user, settings: await adm.getSettings(), categories: CATEGORIES }));
+route('POST', '/api/auth/password', async ({ user, body }) => {
+  const row = await get('SELECT password_hash FROM users WHERE id=?', user.id);
   if (!auth.verifyPassword(String(body.current ?? ''), row.password_hash)) throw new HttpError(400, 'Current password is incorrect');
   auth.validatePassword(body.next);
-  adm.changeOwnPassword(user, body.next);
+  await adm.changeOwnPassword(user, body.next);
   return { ok: true };
 });
 
-route('GET', '/api/public/unit/:id', { public: true }, ({ params }) => {
-  const b = get('SELECT id, name, code FROM branches WHERE id=? AND active=1', Number(params.id));
+route('GET', '/api/public/unit/:id', { public: true }, async ({ params }) => {
+  const b = await get('SELECT id, name, code FROM branches WHERE id=? AND active=1', Number(params.id));
   if (!b) throw new HttpError(404, 'Unit not found');
   return b;
 });
@@ -114,26 +114,26 @@ route('POST', '/api/transfers/:id/cancel', ({ user, params }) => tr.cancelTransf
 
 // ---- dashboard, analytics, reports -----------------------------------------------------------------------------
 route('GET', '/api/dashboard', ({ user, query }) => stats.dashboard(scopeBranch(user, query.branch_id)));
-route('GET', '/api/analytics', requireAdmin, ({ query }) => {
+route('GET', '/api/analytics', requireAdmin, async ({ query }) => {
   const r = rep.resolveRange({ preset: query.preset || 'last30', from: query.from, to: query.to });
   return stats.analytics(r);
 });
 
-function reportFor(user, query) {
+async function reportFor(user, query) {
   if (!can(user, 'reports.view')) throw new HttpError(403, 'You do not have permission to view reports');
   const range = rep.resolveRange(query);
-  return { ...rep.buildReport({ ...range, branchId: scopeBranch(user, query.branch_id) }), preset: range.preset };
+  return { ...(await rep.buildReport({ ...range, branchId: scopeBranch(user, query.branch_id) })), preset: range.preset };
 }
 route('GET', '/api/reports', ({ user, query }) => reportFor(user, query));
 route('GET', '/api/reports/snapshots', ({ user, query }) => rep.listSnapshots(scopeBranch(user, query.branch_id)));
-route('GET', '/api/reports/snapshots/:day', ({ user, params, query }) => {
+route('GET', '/api/reports/snapshots/:day', async ({ user, params, query }) => {
   const day = v.day(params.day, 'day');
   const bid = scopeBranch(user, query.branch_id) ?? 0;
-  const row = get('SELECT data, generated_at FROM daily_reports WHERE report_day=? AND branch_id=?', day, bid);
+  const row = await get('SELECT data, generated_at FROM daily_reports WHERE report_day=? AND branch_id=?', day, bid);
   if (!row) throw new HttpError(404, 'No stored report for that day');
   return { ...JSON.parse(row.data), stored_at: row.generated_at };
 });
-route('POST', '/api/reports/generate', requireAdmin, ({ user, body }) => rep.generateDailyReports(body.day ? v.day(body.day, 'day') : localDay(), user));
+route('POST', '/api/reports/generate', requireAdmin, async ({ user, body }) => rep.generateDailyReports(body.day ? v.day(body.day, 'day') : localDay(), user));
 
 // ---- exports ---------------------------------------------------------------------------------------------------------
 const num = (x) => Math.round(x * 100) / 100;
@@ -152,25 +152,25 @@ function reportSheets(r) {
   ];
 }
 
-route('GET', '/api/export/:kind', ({ user, params, query }) => {
+route('GET', '/api/export/:kind', async ({ user, params, query }) => {
   const format = v.oneOf(query.format, 'format', ['csv', 'xlsx', 'pdf']);
   const stamp = localDay();
   let sheets; let title; let subtitle; let base;
   switch (params.kind) {
     case 'report': {
-      const r = reportFor(user, query);
+      const r = await reportFor(user, query);
       sheets = reportSheets(r); title = 'Daily Stock Report'; subtitle = `${r.scope} | ${r.from} to ${r.to} | generated ${nowISO()}`; base = `stock-report-${r.from}_${r.to}`;
       break;
     }
     case 'inventory': {
-      const rows = inv.listInventory(user, invFilters(user, query));
+      const rows = await inv.listInventory(user, invFilters(user, query));
       sheets = [{ name: 'Inventory', title: 'Inventory', columns: ['Branch', 'Product', 'Category', 'Brand', 'SKU', 'Variant', 'Size', 'Color', 'Material', 'Qty', 'Min Stock', 'Status', 'Purchase Price', 'Selling Price', 'Stock Value', 'Updated'],
         rows: rows.map((r) => [r.branch_name, r.product_name, r.category, r.brand, r.sku, r.variant_name, r.size, r.color, r.material, r.qty, r.min_stock, r.status, r.purchase_price, r.selling_price, num(r.value), r.updated_at]) }];
       title = 'Inventory'; subtitle = `Exported ${stamp}`; base = `inventory-${stamp}`;
       break;
     }
     case 'transactions': {
-      const rows = inv.listTransactions(user, { branch_id: scopeBranch(user, query.branch_id), type: query.type, q: query.q, from: query.from, to: query.to, limit: 5000 });
+      const rows = await inv.listTransactions(user, { branch_id: scopeBranch(user, query.branch_id), type: query.type, q: query.q, from: query.from, to: query.to, limit: 5000 });
       sheets = [{ name: 'Transactions', title: 'Inventory transactions', columns: ['ID', 'Date', 'Branch', 'Type', 'SKU', 'Product', 'Change', 'Previous', 'New', 'Unit Price', 'Reference', 'Reason', 'User'],
         rows: rows.map((r) => [r.id, r.created_at, r.branch_name, r.type, r.sku, r.product_name, r.qty_change, r.prev_qty, r.new_qty, r.unit_price, r.reference, r.reason, r.user_name]) }];
       title = 'Inventory Transactions'; subtitle = `Exported ${stamp}`; base = `transactions-${stamp}`;
@@ -178,7 +178,7 @@ route('GET', '/api/export/:kind', ({ user, params, query }) => {
     }
     case 'activity': {
       if (!isAdmin(user)) throw new HttpError(403, 'Administrator access required');
-      const rows = adm.listActivity({ branch_id: query.branch_id ? Number(query.branch_id) : null, limit: 5000 });
+      const rows = await adm.listActivity({ branch_id: query.branch_id ? Number(query.branch_id) : null, limit: 5000 });
       sheets = [{ name: 'Activity Log', title: 'Activity log', columns: ['ID', 'Time', 'User', 'Role', 'Branch', 'Action', 'Entity', 'Previous Qty', 'New Qty'],
         rows: rows.map((r) => [r.id, r.created_at, r.user_name, r.role, r.branch_name, r.action, r.entity_id, r.prev_qty, r.new_qty]) }];
       title = 'Activity Log'; subtitle = `Exported ${stamp}`; base = `activity-${stamp}`;
@@ -186,21 +186,21 @@ route('GET', '/api/export/:kind', ({ user, params, query }) => {
     }
     default: throw new HttpError(404, 'Unknown export');
   }
-  logActivity(user, 'export.downloaded', { entity: params.kind, details: { format } });
+  await logActivity(user, 'export.downloaded', { entity: params.kind, details: { format } });
   return { __raw: { body: render(format, sheets, { title, subtitle }), type: CONTENT_TYPES[format], filename: `${base}.${format}` } };
 });
 
 // ---- notifications / activity ---------------------------------------------------------------------------------------------
 route('GET', '/api/notifications', ({ user, query }) => adm.listNotifications(user, { unread: query.unread === '1' }));
-route('POST', '/api/notifications/read', ({ user, body }) => ({ updated: adm.markRead(user, body.all ? 'all' : body.ids) }));
+route('POST', '/api/notifications/read', async ({ user, body }) => ({ updated: await adm.markRead(user, body.all ? 'all' : body.ids) }));
 route('GET', '/api/activity', requireAdmin, ({ query }) => adm.listActivity({ ...query, branch_id: query.branch_id ? Number(query.branch_id) : null }));
 route('GET', '/api/activity/mine', ({ user }) => adm.myActivity(user));
 
 // ---- users / settings / backups -------------------------------------------------------------------------------------------
-route('GET', '/api/users', requireAdmin, () => ({ users: adm.listUsers(), roles: auth.listRoles() }));
+route('GET', '/api/users', requireAdmin, async () => ({ users: await adm.listUsers(), roles: await auth.listRoles() }));
 route('POST', '/api/users', requireAdmin, ({ user, body }) => adm.createUser(user, body));
 route('PUT', '/api/users/:id', requireAdmin, ({ user, body, params }) => adm.updateUser(user, id(params), body));
-route('GET', '/api/settings', requireAdmin, () => ({ settings: adm.getSettings(), backups: adm.listBackups(), report_time: config.reportTime, timezone: config.tz }));
+route('GET', '/api/settings', requireAdmin, async () => ({ settings: await adm.getSettings(), backups: await adm.listBackups(), report_time: config.reportTime, timezone: config.tz }));
 route('PUT', '/api/settings', requireAdmin, ({ user, body }) => adm.saveSettings(user, body));
 route('POST', '/api/backups', requireAdmin, ({ user }) => adm.createBackup(user));
 
